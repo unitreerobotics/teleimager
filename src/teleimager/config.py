@@ -65,7 +65,7 @@ def apply_streaming_config(server_config: dict, streaming: dict, *, protocols=("
         if type(enabled) is not bool:
             raise TypeError(f"streaming.{protocol}.enabled must be a boolean.")
         if protocol == "tcp":
-            allowed = {"enabled", "codec", "control_host", "control_port", "stream_name", "layout", "camera_topics", "width", "height", "fps", "bitrate", "gop_length", "pixel_format", "preset", "tune", "threads",
+            allowed = {"enabled", "codec", "control_host", "control_port", "stream_name", "head_topics", "width", "height", "fps", "bitrate", "gop_length", "pixel_format", "preset", "tune", "threads",
                        "eye_shape", "eye_fov", "max_bitrate", "min_bitrate", "vbv_seconds", "intra_refresh", "codecs"}
         else:
             allowed = {"enabled", "codec", "ports"}
@@ -171,14 +171,26 @@ def _check_topic_ports(settings: dict, protocol: str, field: str) -> dict:
 
 
 def _check_app_stream_settings(settings: dict) -> None:
-    """Validate the optional version-two App stream fields of streaming.tcp.
+    """Validate the optional App-stream fields of streaming.tcp.
 
-    eye_shape is the (height, width) upper limit of one immersive eye in
-    16-pixel blocks; eye_fov is the horizontal field of view in degrees of a
-    rectified immersive eye (head cameras with a calibration); max_bitrate is the immersive budget and min_bitrate the
-    floor of bitrate adaptation; vbv_seconds sizes the rate-control buffer;
-    codecs lists the encoders offered to the App.
+    head_topics maps head roles to camera topics; eye_shape is the (height,
+    width) upper limit of one immersive eye in 16-pixel blocks; eye_fov is the
+    horizontal field of view in degrees of a rectified immersive eye;
+    max_bitrate is the immersive budget and min_bitrate the floor of bitrate
+    adaptation; vbv_seconds sizes the rate-control buffer; codecs lists the
+    encoders offered to the App.
     """
+    head_topics = settings.get("head_topics")
+    if head_topics is not None:
+        if not isinstance(head_topics, dict) or not head_topics:
+            raise TypeError("streaming.tcp.head_topics must contain a head-role mapping.")
+        if set(head_topics) - {"head_stereo", "head_mono", "head_left", "head_right"}:
+            raise ValueError(f"streaming.tcp.head_topics has an unknown head role: {sorted(set(head_topics) - {'head_stereo', 'head_mono', 'head_left', 'head_right'})!r}.")
+        for role, topic in head_topics.items():
+            if not isinstance(topic, str) or not topic:
+                raise ValueError(f"streaming.tcp.head_topics[{role!r}] must be a non-empty camera topic.")
+        if len({role for role in ("head_stereo", "head_mono") if role in head_topics}) > 1:
+            raise ValueError("streaming.tcp.head_topics takes one of head_stereo and head_mono.")
     eye_shape = settings.get("eye_shape")
     if eye_shape is not None:
         if (not isinstance(eye_shape, (list, tuple)) or len(eye_shape) != 2

@@ -37,9 +37,20 @@ from .camera.rtp import RtpCamera
 from .camera.uvc import UVCCamera
 from .camera.v4l2 import V4L2Camera
 from .config import read_server_config
-from .host import reload_uvcvideo_module, set_performance_mode, setup_permissions, setup_service
+from .host import (
+    reload_uvcvideo_module,
+    set_performance_mode,
+    setup_permissions,
+    setup_service,
+)
 from .rectification import DEFAULT_EYE_FOV, Rectifier
 from .transport import webrtc
+from .transport.tcp_stream import (
+    DEFAULT_STREAM_NAME,
+    HEAD_SOURCE,
+    LAYOUT_STEREO,
+    TcpStreamServer,
+)
 from .transport.webrtc import WebRTC_PublisherManager
 from .transport.zmq_publisher import ZMQ_PublisherManager
 from .transport.zmq_request import ZMQ_Responder
@@ -54,10 +65,60 @@ KEY_PEM_PATH = webrtc.KEY_PEM_PATH
 # Publishers wait this long for a new frame before warning once about a stall.
 PUBLISH_TIMEOUT = 0.5  # s
 # Camera keys renamed in TeleImager 2.1.0, as (old, new).
-RENAMED_CAMERA_KEYS = (("type", "driver_type"), ("enable_zmq", "enable_color_zmq"),
-                       ("zmq_port", "color_zmq_port"), ("enable_depth", "enable_depth_zmq"))
-# Calibration views each head role shows; a binocular head_stereo frame shows both.
-HEAD_ROLE_EYES = {"head_left": ("left",), "head_right": ("right",), "head_mono": ("mono",)}
+RENAMED_CAMERA_KEYS = (
+    ("type", "driver_type"),
+    ("enable_zmq", "enable_color_zmq"),
+    ("zmq_port", "color_zmq_port"),
+    ("enable_depth", "enable_depth_zmq"),
+)
+# Head roles of the App stream and the calibration views each one shows; a
+# binocular head_stereo frame shows both eyes.
+HEAD_ROLES = ("head_stereo", "head_mono", "head_left", "head_right")
+HEAD_ROLE_EYES = {
+    "head_left": ("left",),
+    "head_right": ("right",),
+    "head_mono": ("mono",),
+}
+DEFAULT_HEAD_TOPICS = {
+    "head_stereo": "head_stereo_camera",
+    "head_mono": "head_mono_camera",
+    "head_left": "head_left_mono_camera",
+    "head_right": "head_right_mono_camera",
+}
+
+
+def read_head_topics(app_stream_config, cameras):
+    """Return the head role-to-topic mapping of the App stream.
+
+    A robot has one head source: a side-by-side stereo topic, a mono topic, or
+    a pair of independent eye topics. The role names the eye a topic shows for
+    the immersive view.
+
+    Raises:
+        TypeError: head_topics is not a mapping.
+        ValueError: A role is unknown, a topic is empty or repeated, or more
+            than one head source is configured.
+    """
+    roles = app_stream_config.get("head_topics", DEFAULT_HEAD_TOPICS)
+    if not isinstance(roles, dict) or not roles:
+        raise TypeError("head_topics must contain a head-role mapping.")
+    if set(roles) - set(HEAD_ROLES):
+        raise ValueError("head_topics contains an unknown head role.")
+    if any(not isinstance(topic, str) or not topic for topic in roles.values()):
+        raise ValueError("head_topics must map roles to non-empty topic names.")
+    if len(set(roles.values())) != len(roles):
+        raise ValueError("head_topics must use a distinct topic for each role.")
+    single_heads = sum(
+        roles.get(role) in cameras for role in ("head_mono", "head_stereo")
+    )
+    independent_eyes = any(
+        roles.get(role) in cameras for role in ("head_left", "head_right")
+    )
+    if single_heads > 1 or (single_heads and independent_eyes):
+        raise ValueError(
+            "head_topics must select one head source: mono, stereo, or independent eyes."
+        )
+    return {role: roles[role] for role in HEAD_ROLES if role in roles}
 
 
 def load_server_config(cli_path=None, *, streaming_config=None):
@@ -69,14 +130,18 @@ def load_server_config(cli_path=None, *, streaming_config=None):
     """
     reference = cli_path or os.environ.get("TELEIMAGER_CONFIG")
     if not reference:
-        raise ValueError("Select a server configuration with --config or TELEIMAGER_CONFIG.")
+        raise ValueError(
+            "Select a server configuration with --config or TELEIMAGER_CONFIG."
+        )
     path = Path(reference).expanduser().resolve()
     try:
         config = read_server_config(path, streaming_config=streaming_config)
         logger_mp.info(f"[Teleimager] Loaded server config from {path}")
         return config
     except Exception as e:
-        logger_mp.error(f"[Teleimager] Failed to load configuration file at {path}: {e}")
+        logger_mp.error(
+            f"[Teleimager] Failed to load configuration file at {path}: {e}"
+        )
         sys.exit(1)
 
 
@@ -85,11 +150,12 @@ class TeleImageServer:
 
     Construction opens active camera backends and the configuration responder.
     start() launches capture and output workers; stop() requests shutdown, and
-    wait_until_stopped() waits for that request and performs cleanup. A head
-    camera of the stereo_quad App stream whose settings set
-    ``rectify_immersive: true`` and carry a ``calibration`` (see
-    ``teleimager.rectification``) shows the immersive view rectified, eye_fov
-    degrees across; the others show it as captured.
+    wait_until_stopped() waits for that request and performs cleanup. The App
+    offers every camera of the robot and shows the head as both eyes side by
+    side. A head camera whose settings set ``rectify_immersive: true`` and
+    carry a ``calibration`` (see ``teleimager.rectification``) shows the
+    immersive view rectified, eye_fov degrees across; the others show it as
+    captured.
     """
 
     def __init__(self, server_config, enable_isaacsim=False):
@@ -109,9 +175,16 @@ class TeleImageServer:
             # Renamed keys fail loudly instead of being ignored.
             for old, new in RENAMED_CAMERA_KEYS:
                 if old in server_cfg:
-                    raise ValueError(f"[Teleimager] {cam_topic}: config key '{old}' was renamed to '{new}'")
-            if server_cfg.get("enable_depth_zmq", False) and server_cfg.get("driver_type", "uvc").lower() != "realsense":
-                raise ValueError(f"[Teleimager] {cam_topic}: enable_depth_zmq is only supported for realsense cameras")
+                    raise ValueError(
+                        f"[Teleimager] {cam_topic}: config key '{old}' was renamed to '{new}'"
+                    )
+            if (
+                server_cfg.get("enable_depth_zmq", False)
+                and server_cfg.get("driver_type", "uvc").lower() != "realsense"
+            ):
+                raise ValueError(
+                    f"[Teleimager] {cam_topic}: enable_depth_zmq is only supported for realsense cameras"
+                )
 
         webrtc.CERT_PEM_PATH = CERT_PEM_PATH
         webrtc.KEY_PEM_PATH = KEY_PEM_PATH
@@ -124,57 +197,15 @@ class TeleImageServer:
         self._app_stream_config = (server_config or {}).get("app_stream", {})
         self._app_stream = None
         self._app_stream_topics = ()
-        self._app_stream_roles = {}
-        self._app_stream_layout = self._app_stream_config.get("layout", "default")
+        self._head_topics_by_role = {}
         self._camera_frame_times = {}
+        cameras = server_config["camera"]
         if self._app_stream_config.get("enabled", False):
-            from .transport.tcp_stream import DEFAULT_STREAM_NAME, TcpStreamServer
-
-            if self._app_stream_layout not in ("default", "stereo_quad"):
-                raise ValueError(f"Unknown App stream layout: {self._app_stream_layout}")
-            if self._app_stream_layout == "stereo_quad":
-                roles = self._app_stream_config.get("camera_topics", {
-                    "head_stereo": "head_stereo_camera",
-                    "head_mono": "head_mono_camera",
-                    "head_left": "head_left_mono_camera",
-                    "head_right": "head_right_mono_camera",
-                    "wrist_left": "wrist_left_camera",
-                    "wrist_right": "wrist_right_camera",
-                })
-                if not isinstance(roles, dict) or not roles:
-                    raise TypeError("stereo_quad camera_topics must contain a camera-role mapping.")
-                if set(roles) - {"head_mono", "head_stereo", "head_left", "head_right", "wrist_left", "wrist_right"}:
-                    raise ValueError("stereo_quad camera_topics contains an unknown camera role.")
-                if any(not isinstance(topic, str) or not topic for topic in roles.values()):
-                    raise ValueError("stereo_quad camera_topics must map roles to non-empty topic names.")
-                if len(set(roles.values())) != len(roles):
-                    raise ValueError("stereo_quad camera_topics must use a distinct topic for each role.")
-                cameras = self._server_config["camera"]
-                single_heads = sum(roles.get(role) in cameras for role in ("head_mono", "head_stereo"))
-                independent_eyes = any(roles.get(role) in cameras for role in ("head_left", "head_right"))
-                if single_heads > 1 or (single_heads and independent_eyes):
-                    raise ValueError("stereo_quad must select one head source: mono, stereo, or independent eyes.")
-                self._app_stream_roles = dict(roles)
-                self._app_stream_topics = tuple(topic for topic in roles.values() if topic in cameras)
-            else:
-                topics = self._app_stream_config.get(
-                    "camera_topics", ("head_stereo_camera", "wrist_left_camera", "wrist_right_camera"),
-                )
-                if not isinstance(topics, (list, tuple)) or len(topics) not in (1, 3):
-                    raise ValueError("default camera_topics must contain one or three cameras.")
-                self._app_stream_topics = tuple(topics)
-            self._app_stream = TcpStreamServer(
-                control_host=self._app_stream_config.get("control_host", "0.0.0.0"),
-                control_port=self._app_stream_config.get("control_port", 13579),
-                video_config=self._app_stream_config,
-                stream_name=self._app_stream_config.get(
-                    "stream_name",
-                    DEFAULT_STREAM_NAME,
-                ),
-                # Version two places head roles, so it needs the role mapping.
-                stereo_enabled=self._app_stream_layout == "stereo_quad",
-                eye_source_shape=self._eye_source_shape,
+            self._head_topics_by_role = read_head_topics(
+                self._app_stream_config, cameras
             )
+            # The App offers every camera of the robot, so every one opens.
+            self._app_stream_topics = tuple(cameras)
         self._rectifiers = self._build_rectifiers()
 
         if not self._enable_isaacsim and any(
@@ -191,8 +222,12 @@ class TeleImageServer:
         try:
             # Open only cameras needed by an enabled output.
             for cam_topic, server_cfg in self._server_config["camera"].items():
-                if (not server_cfg.get("enable_color_zmq", False) and not server_cfg.get("enable_depth_zmq", False)
-                        and not server_cfg.get("enable_webrtc", False) and cam_topic not in self._app_stream_topics):
+                if (
+                    not server_cfg.get("enable_color_zmq", False)
+                    and not server_cfg.get("enable_depth_zmq", False)
+                    and not server_cfg.get("enable_webrtc", False)
+                    and cam_topic not in self._app_stream_topics
+                ):
                     continue
 
                 driver_type = server_cfg.get("driver_type", "uvc").lower()
@@ -201,37 +236,72 @@ class TeleImageServer:
 
                 try:
                     if driver_type == "v4l2":
-                        self._cameras[cam_topic] = V4L2Camera.from_config(cam_topic, server_cfg)
+                        self._cameras[cam_topic] = V4L2Camera.from_config(
+                            cam_topic, server_cfg
+                        )
                     elif driver_type == "realsense":
                         rs = RealSenseCamera.get_realsense_module()
-                        logger_mp.info(f"[Teleimager] RealSense SDK {rs.__version__} ({rs.__file__})")
-                        self._cameras[cam_topic] = RealSenseCamera.from_config(cam_topic, server_cfg)
+                        logger_mp.info(
+                            f"[Teleimager] RealSense SDK {rs.__version__} ({rs.__file__})"
+                        )
+                        self._cameras[cam_topic] = RealSenseCamera.from_config(
+                            cam_topic, server_cfg
+                        )
                     elif driver_type == "uvc":
-                        self._cameras[cam_topic] = UVCCamera.from_config(cam_topic, server_cfg)
+                        self._cameras[cam_topic] = UVCCamera.from_config(
+                            cam_topic, server_cfg
+                        )
                     elif driver_type == "gstreamer":
-                        self._cameras[cam_topic] = GStreamerCamera.from_config(cam_topic, server_cfg)
+                        self._cameras[cam_topic] = GStreamerCamera.from_config(
+                            cam_topic, server_cfg
+                        )
                     elif driver_type == "rtp":
-                        self._cameras[cam_topic] = RtpCamera.from_config(cam_topic, server_cfg)
+                        self._cameras[cam_topic] = RtpCamera.from_config(
+                            cam_topic, server_cfg
+                        )
                     elif driver_type == "isaacsim":
-                        self._cameras[cam_topic] = IsaacSimCamera.from_config(cam_topic, server_cfg)
+                        self._cameras[cam_topic] = IsaacSimCamera.from_config(
+                            cam_topic, server_cfg
+                        )
                     else:
-                        logger_mp.error(f"[Teleimager] Unknown driver_type {driver_type} for {cam_topic}, skipping...")
+                        logger_mp.error(
+                            f"[Teleimager] Unknown driver_type {driver_type} for {cam_topic}, skipping..."
+                        )
                         continue
                 except Exception as exc:
                     # One camera out of order does not stop the others: it stays
                     # out, every output skips it, and the health check names it.
                     self._cameras[cam_topic] = None
-                    logger_mp.error(f"[Image Server] {cam_topic} unavailable: {exc}; the other cameras keep running.")
+                    logger_mp.error(
+                        f"[Image Server] {cam_topic} unavailable: {exc}; the other cameras keep running."
+                    )
 
             for camera_topic in self._app_stream_topics:
                 camera = self._cameras.get(camera_topic)
                 if camera is None:
-                    logger_mp.warning(f"[App Stream] {camera_topic} unavailable; using nocarema tile.")
+                    logger_mp.warning(
+                        "[App Stream] %s unavailable; the App leaves it out.",
+                        camera_topic,
+                    )
                     continue
                 camera.enable_bgr_output()
             for camera_topic, rectifier in self._rectifiers.items():
                 if self._cameras.get(camera_topic) is not None:
                     self._cameras[camera_topic].set_rectifier(rectifier)
+            if self._app_stream_config.get("enabled", False):
+                sources = self._app_stream_sources()
+                logger_mp.info("[App Stream] Cameras: %s.", list(sources))
+                self._app_stream = TcpStreamServer(
+                    control_host=self._app_stream_config.get("control_host", "0.0.0.0"),
+                    control_port=self._app_stream_config.get("control_port", 13579),
+                    video_config=self._app_stream_config,
+                    stream_name=self._app_stream_config.get(
+                        "stream_name", DEFAULT_STREAM_NAME
+                    ),
+                    cameras=sources,
+                    source_shape=self._source_shape,
+                    eye_source_shape=self._eye_source_shape,
+                )
         except Exception:
             logger_mp.error("[Teleimager] Initialization failed", exc_info=True)
             self._clean_up()
@@ -243,23 +313,29 @@ class TeleImageServer:
         """Refresh one camera's buffers until capture stops or fails.
 
         Pace shared-memory sources explicitly; hardware backends block on capture.
-        RTP timeouts retry, while unavailable stereo_quad cameras may leave the
-        other streams running with a placeholder in the App preview.
+        RTP timeouts retry, while an unavailable camera leaves the other streams
+        running with a placeholder in the App view.
         """
         try:
-            interval = 1.0 / camera.get_fps() if camera._capture_requires_pacing else 0.0
+            interval = (
+                1.0 / camera.get_fps() if camera._capture_requires_pacing else 0.0
+            )
             next_frame_time = time.monotonic()
             while not self._stop_event.is_set():
                 try:
                     camera._update_frame()
                     self._camera_frame_times[cam_topic] = time.monotonic()
                 except Exception as e:
-                    logger_mp.error(f"[Image Server] Error updating frame for {cam_topic} camera: {e}")
+                    logger_mp.error(
+                        f"[Image Server] Error updating frame for {cam_topic} camera: {e}"
+                    )
                     self._camera_frame_times.pop(cam_topic, None)
                     if isinstance(camera, RtpCamera) and isinstance(e, TimeoutError):
                         continue
                     # This camera stops here; the others keep serving.
-                    logger_mp.error(f"[Image Server] {cam_topic} stopped; the other cameras keep running.")
+                    logger_mp.error(
+                        f"[Image Server] {cam_topic} stopped; the other cameras keep running."
+                    )
                     break
                 if not interval:
                     continue
@@ -270,8 +346,12 @@ class TeleImageServer:
                 else:
                     next_frame_time = time.monotonic()
         except Exception as e:
-            logger_mp.error(f"[Image Server] Failed to update frames for {cam_topic} camera: {e}")
-            logger_mp.error(f"[Image Server] {cam_topic} stopped; the other cameras keep running.")
+            logger_mp.error(
+                f"[Image Server] Failed to update frames for {cam_topic} camera: {e}"
+            )
+            logger_mp.error(
+                f"[Image Server] {cam_topic} stopped; the other cameras keep running."
+            )
 
     def _color_zmq_pub(self, cam_topic: str, camera: BaseCamera):
         """Publish each new color JPEG frame over ZMQ as it arrives, until shutdown.
@@ -286,13 +366,19 @@ class TeleImageServer:
                 if jpeg_bytes is None:
                     # Shutdown stops capture first; that is not a stall.
                     if not no_frame_warned and not self._stop_event.is_set():
-                        logger_mp.warning(f"[Image Server] {cam_topic} produced no new frame for {PUBLISH_TIMEOUT}s.")
+                        logger_mp.warning(
+                            f"[Image Server] {cam_topic} produced no new frame for {PUBLISH_TIMEOUT}s."
+                        )
                         no_frame_warned = True
                     continue
                 no_frame_warned = False
-                self._zmq_publisher_manager.publish(jpeg_bytes, camera.get_color_zmq_port())
+                self._zmq_publisher_manager.publish(
+                    jpeg_bytes, camera.get_color_zmq_port()
+                )
         except Exception as e:
-            logger_mp.error(f"[Image Server] Failed to publish zmq frame from {cam_topic} camera: {e}")
+            logger_mp.error(
+                f"[Image Server] Failed to publish zmq frame from {cam_topic} camera: {e}"
+            )
 
     def _depth_zmq_pub(self, cam_topic: str, camera: BaseCamera):
         """Publish each new depth packet over ZMQ as it arrives, until shutdown.
@@ -305,13 +391,19 @@ class TeleImageServer:
                 depth_bytes = camera.get_depth_zmq_message(timeout=PUBLISH_TIMEOUT)
                 if depth_bytes is None:
                     if not no_frame_warned and not self._stop_event.is_set():
-                        logger_mp.warning(f"[Image Server] {cam_topic} produced no new depth frame for {PUBLISH_TIMEOUT}s.")
+                        logger_mp.warning(
+                            f"[Image Server] {cam_topic} produced no new depth frame for {PUBLISH_TIMEOUT}s."
+                        )
                         no_frame_warned = True
                     continue
                 no_frame_warned = False
-                self._zmq_publisher_manager.publish(depth_bytes, camera.get_depth_zmq_port())
+                self._zmq_publisher_manager.publish(
+                    depth_bytes, camera.get_depth_zmq_port()
+                )
         except Exception as e:
-            logger_mp.error(f"[Image Server] Failed to publish depth frame from {cam_topic} camera: {e}")
+            logger_mp.error(
+                f"[Image Server] Failed to publish depth frame from {cam_topic} camera: {e}"
+            )
 
     def _webrtc_pub(self, cam_topic: str, camera: BaseCamera):
         """Submit each new WebRTC video frame as it arrives while a client is connected.
@@ -322,7 +414,9 @@ class TeleImageServer:
         """
         try:
             webrtc_codec = camera.get_webrtc_codec()
-            connected = self._webrtc_publisher_manager.connected_event(camera.get_webrtc_port(), codec_pref=webrtc_codec)
+            connected = self._webrtc_publisher_manager.connected_event(
+                camera.get_webrtc_port(), codec_pref=webrtc_codec
+            )
             camera.set_webrtc_connected(connected)
             no_frame_warned = False
             while not self._stop_event.is_set():
@@ -332,34 +426,45 @@ class TeleImageServer:
                 frame = camera.get_color_webrtc_frame(timeout=PUBLISH_TIMEOUT)
                 if frame is not None:
                     no_frame_warned = False
-                    self._webrtc_publisher_manager.publish(frame, camera.get_webrtc_port(), codec_pref=webrtc_codec)
-                elif connected.is_set() and not no_frame_warned and not self._stop_event.is_set():
-                    logger_mp.warning(f"[Image Server] {cam_topic} produced no new frame for {PUBLISH_TIMEOUT}s.")
+                    self._webrtc_publisher_manager.publish(
+                        frame, camera.get_webrtc_port(), codec_pref=webrtc_codec
+                    )
+                elif (
+                    connected.is_set()
+                    and not no_frame_warned
+                    and not self._stop_event.is_set()
+                ):
+                    logger_mp.warning(
+                        f"[Image Server] {cam_topic} produced no new frame for {PUBLISH_TIMEOUT}s."
+                    )
                     no_frame_warned = True
         except Exception as e:
-            logger_mp.error(f"[Image Server] Failed to publish rtc frame from {cam_topic} camera: {e}")
+            logger_mp.error(
+                f"[Image Server] Failed to publish rtc frame from {cam_topic} camera: {e}"
+            )
 
     def _app_stream_pub(self):
-        """Compose and send App frames for the active request's geometry.
+        """Compose and send App frames for the active request.
 
-        With head roles, a frame is composed only when every live head camera
-        (one with a capture in the last 0.5 s) has a newer capture, so both
-        eyes always show the same instant. Pairing a new eye with the other's
-        previous capture shows the eyes different moments, which distorts depth
-        in motion and is harder on the viewer than a repeated frame; such a
+        The head view, whether the window shows the head or the immersive view
+        asks for it, is composed only when every live head camera (one with a
+        capture in the last 0.5 s) has a newer capture, so both eyes always
+        show the same instant. Pairing a new eye with the other's previous
+        capture shows the eyes different moments, which distorts depth in
+        motion and is harder on the viewer than a repeated frame; such a
         partial frame goes out only when an eye has lagged for 2.5 frame
-        periods. Encoding follows the cameras instead of a free-running timer;
-        without new captures a placeholder frame still goes out twice a second.
-        Immersive (stereo) frames use the cameras' display buffers, window
-        (quad) frames their BGR buffers. The default layout has no head roles
-        and uses the stream frame rate.
+        periods, and without new captures a placeholder goes out twice a
+        second. Any other camera is sent at the stream frame rate and keeps its
+        last frame while it stalls. Immersive frames use the head cameras'
+        display buffers, window frames their BGR buffers.
         """
-        from .transport.tcp_stream import compose_camera_output, compose_stream_frame
+        from .transport.tcp_stream import compose_stream_frame
 
         stream = self._app_stream
         active_generation = None
         last_head_times = {}
         first_new_at = None
+        last_frame = None
         last_sent_at = float("-inf")
         next_timer_frame = 0.0
         paired = partial = 0
@@ -378,23 +483,33 @@ class TeleImageServer:
                 self._set_display_shapes(geometry)
                 last_head_times = {}
                 first_new_at = None
+                last_frame = None
+                next_timer_frame = 0.0
             stream.pump()
 
             now = time.monotonic()
             if now >= next_pair_log:
                 if paired or partial:
-                    logger_mp.info(f"[App Stream] head frames paired={paired} partial={partial} in 5s")
+                    logger_mp.info(
+                        "[App Stream] head frames paired=%d partial=%d in 5s",
+                        paired,
+                        partial,
+                    )
                 paired = partial = 0
                 next_pair_log = now + 5.0
-            head_topics = self._head_topics()
-            if head_topics:
-                times = {topic: self._camera_frame_times.get(topic) for topic in head_topics}
+            if geometry.source == HEAD_SOURCE:
+                head_topics = self._head_topics()
+                times = {
+                    topic: self._camera_frame_times.get(topic) for topic in head_topics
+                }
                 live = [
-                    topic for topic, captured_at in times.items()
+                    topic
+                    for topic, captured_at in times.items()
                     if captured_at is not None and now - captured_at < 0.5
                 ]
                 newer = [
-                    topic for topic in live
+                    topic
+                    for topic in live
                     if times[topic] > last_head_times.get(topic, float("-inf"))
                 ]
                 if not newer and now - last_sent_at < 0.5:
@@ -421,24 +536,20 @@ class TeleImageServer:
                 next_timer_frame = now + 1.0 / geometry.fps
 
             try:
-                if self._app_stream_layout == "stereo_quad":
-                    frames_by_role = self._role_frames(display=geometry.layout == "stereo")
-                    output = compose_stream_frame(frames_by_role, geometry)
+                if geometry.layout == LAYOUT_STEREO:
+                    output = compose_stream_frame(self._head_eye_frames(), geometry)
                 else:
-                    frames = [
-                        camera.get_bgr_frame() if camera is not None else None
-                        for camera in (self._cameras.get(topic) for topic in self._app_stream_topics)
-                    ]
-                    if any(frame is None for frame in frames):
+                    frame = self._source_frame(geometry.source)
+                    if frame is not None:
+                        last_frame = frame
+                    output = last_frame
+                    if output is None:
                         self._stop_event.wait(0.01)
                         continue
-                    output = compose_camera_output(
-                        frames, width=geometry.width, height=geometry.height, layout="default",
-                    )
                 stream.send_frame(output, generation=generation)
                 last_sent_at = now
             except Exception as exc:
-                logger_mp.warning(f"[App Stream] Failed to publish frame: {exc}")
+                logger_mp.warning("[App Stream] Failed to publish frame: %s", exc)
                 self._stop_event.wait(0.1)
 
     def _build_rectifiers(self):
@@ -451,38 +562,107 @@ class TeleImageServer:
         fov = self._app_stream_config.get("eye_fov", DEFAULT_EYE_FOV)
         cameras = self._server_config["camera"]
         rectifiers = {}
-        for role, topic in self._app_stream_roles.items():
-            if not role.startswith("head") or topic not in cameras:
+        for role, topic in self._head_topics_by_role.items():
+            if topic not in cameras:
                 continue
             rectify = cameras[topic].get("rectify_immersive", False)
             if type(rectify) is not bool:
-                raise TypeError(f"[Teleimager] {topic}: rectify_immersive must be a boolean, got {rectify!r}.")
+                raise TypeError(
+                    f"[Teleimager] {topic}: rectify_immersive must be a boolean, got {rectify!r}."
+                )
             calibration = cameras[topic].get("calibration")
             if not rectify:
                 if calibration is not None:
-                    logger_mp.info("[App Stream] %s: rectify_immersive is off; the immersive view shows it as captured.",
-                                   topic)
+                    logger_mp.info(
+                        "[App Stream] %s: rectify_immersive is off; the immersive view shows it as captured.",
+                        topic,
+                    )
                 continue
             if calibration is None:
-                logger_mp.info("[App Stream] %s has no calibration; the immersive view shows it unrectified.", topic)
+                logger_mp.info(
+                    "[App Stream] %s has no calibration; the immersive view shows it unrectified.",
+                    topic,
+                )
                 continue
-            eyes = HEAD_ROLE_EYES.get(role, ("left", "right") if cameras[topic].get("binocular", False) else ("mono",))
-            rectifiers[topic] = Rectifier.from_calibration(calibration, eyes=eyes, fov=fov, label=topic)
-            logger_mp.info("[App Stream] %s: immersive view rectified from its calibration (%s, %g degrees across).",
-                           topic, " and ".join(eyes), fov)
+            eyes = HEAD_ROLE_EYES.get(
+                role,
+                ("left", "right")
+                if cameras[topic].get("binocular", False)
+                else ("mono",),
+            )
+            rectifiers[topic] = Rectifier.from_calibration(
+                calibration, eyes=eyes, fov=fov, label=topic
+            )
+            logger_mp.info(
+                "[App Stream] %s: immersive view rectified from its calibration (%s, %g degrees across).",
+                topic,
+                " and ".join(eyes),
+                fov,
+            )
         return rectifiers
+
+    def _app_stream_sources(self):
+        """Return the camera sources the App can show, in display order.
+
+        Every camera of the robot is one source; the head topics collapse into
+        the single ``head`` source that shows both eyes side by side.
+        """
+        head_topics = set(self._head_topics_by_role.values())
+        sources = []
+        for topic in self._server_config["camera"]:
+            if self._cameras.get(topic) is None:
+                continue
+            source = HEAD_SOURCE if topic in head_topics else topic
+            if source not in sources:
+                sources.append(source)
+        return tuple(sources)
 
     def _head_topics(self):
         """Return the opened camera topics that feed head roles."""
         return tuple(
             topic
-            for role, topic in self._app_stream_roles.items()
-            if role.startswith("head") and self._cameras.get(topic) is not None
+            for topic in self._head_topics_by_role.values()
+            if self._cameras.get(topic) is not None
         )
+
+    def _source_shape(self, source):
+        """Return the (height, width) of the frame one camera source shows."""
+        if source == HEAD_SOURCE:
+            shapes = []
+            for topic in self._head_topics():
+                shape = self._cameras[topic].get_source_shape()
+                if shape is None:
+                    return None
+                shapes.append(shape)
+            if not shapes:
+                return None
+            if len(shapes) == 1:
+                return shapes[0]
+            return (
+                max(shape[0] for shape in shapes),
+                sum(shape[1] for shape in shapes),
+            )
+        camera = self._cameras.get(source)
+        return camera.get_source_shape() if camera is not None else None
+
+    def _source_frame(self, source):
+        """Return the BGR frame one camera source shows, or None."""
+        if source == HEAD_SOURCE:
+            frames = []
+            for topic in self._head_topics():
+                frame = self._cameras[topic].get_bgr_frame()
+                if frame is None:
+                    return None
+                frames.append(frame)
+            if not frames:
+                return None
+            return frames[0] if len(frames) == 1 else np.hstack(frames)
+        camera = self._cameras.get(source)
+        return camera.get_bgr_frame() if camera is not None else None
 
     def _eye_source_shape(self):
         """Return the (height, width) of one head eye as captured, or None."""
-        roles = self._app_stream_roles
+        roles = self._head_topics_by_role
         for role in ("head_left", "head_right", "head_stereo", "head_mono"):
             camera = self._cameras.get(roles.get(role))
             if camera is None:
@@ -490,43 +670,54 @@ class TeleImageServer:
             shape = camera.get_source_shape()
             if shape is None:
                 continue
-            if role == "head_stereo" and self._server_config["camera"][roles[role]].get("binocular", False):
+            if role == "head_stereo" and self._server_config["camera"][roles[role]].get(
+                "binocular", False
+            ):
                 return (shape[0], shape[1] // 2)
             return shape
         return None
 
     def _set_display_shapes(self, geometry):
-        """Select display shapes for head cameras of a stereo geometry, else stop them."""
-        stereo = geometry is not None and geometry.layout == "stereo"
-        eye = geometry.rect("head_left") if stereo else None
-        for role, topic in self._app_stream_roles.items():
+        """Select display shapes for head cameras of an immersive view, else stop them."""
+        eye = geometry.rect("head_left") if geometry is not None else None
+        for role, topic in self._head_topics_by_role.items():
             camera = self._cameras.get(topic)
             if camera is None:
                 continue
             shape = None
-            if eye is not None and role.startswith("head"):
+            if eye is not None:
                 _, _, eye_width, eye_height = eye
                 binocular = self._server_config["camera"][topic].get("binocular", False)
-                shape = (eye_height, 2 * eye_width if role == "head_stereo" and binocular else eye_width)
+                shape = (
+                    eye_height,
+                    2 * eye_width if role == "head_stereo" and binocular else eye_width,
+                )
             camera.set_display_shape(shape)
 
-    def _role_frames(self, *, display):
-        """Return fresh frames by role with heads split or shared, or None when stale."""
+    def _head_eye_frames(self):
+        """Return fresh rectified eye frames by head role, or None when stale."""
         now = time.monotonic()
+        cameras = self._server_config["camera"]
         frames_by_role = {}
-        for role, topic in self._app_stream_roles.items():
+        for role in HEAD_ROLES:
+            topic = self._head_topics_by_role.get(role)
             camera = self._cameras.get(topic)
             frame = None
-            if camera is not None and now - self._camera_frame_times.get(topic, float("-inf")) < 2.0:
-                frame = camera.get_display_frame() if display and role.startswith("head") else camera.get_bgr_frame()
+            if (
+                camera is not None
+                and now - self._camera_frame_times.get(topic, float("-inf")) < 2.0
+            ):
+                frame = camera.get_display_frame()
             frames_by_role[role] = frame
         for role in ("head_mono", "head_stereo"):
-            head_topic = self._app_stream_roles.get(role)
-            if head_topic not in self._server_config["camera"]:
+            head_topic = self._head_topics_by_role.get(role)
+            if head_topic not in cameras:
                 continue
             head = frames_by_role.get(role)
-            if head is not None and self._server_config["camera"][head_topic].get("binocular", False):
-                frames_by_role["head_left"], frames_by_role["head_right"] = np.hsplit(head, 2)
+            if head is not None and cameras[head_topic].get("binocular", False):
+                frames_by_role["head_left"], frames_by_role["head_right"] = np.hsplit(
+                    head, 2
+                )
             else:
                 frames_by_role["head_left"] = frames_by_role["head_right"] = head
         return frames_by_role
@@ -555,20 +746,24 @@ class TeleImageServer:
                 try:
                     cam.release()
                 except Exception as e:
-                    logger_mp.error(f"[Image Server] Error releasing camera {cam._cam_topic}: {e}")
+                    logger_mp.error(
+                        f"[Image Server] Error releasing camera {cam._cam_topic}: {e}"
+                    )
         logger_mp.info("[Image Server] Clean up completed. Server stopped.")
 
     # Public API.
     def start(self):
         """Launch capture workers, check readiness, and start enabled outputs.
 
-        RTP sources and stereo_quad preview cameras do not block startup waiting
-        for readiness. Other readiness failures request shutdown and clean up.
+        RTP sources and App-stream cameras do not block startup waiting for
+        readiness. Other readiness failures request shutdown and clean up.
         """
         for camera_topic, camera in self._cameras.items():
             if camera is None:
                 continue
-            t = threading.Thread(target=self._update_frames, args=(camera_topic, camera), daemon=True)
+            t = threading.Thread(
+                target=self._update_frames, args=(camera_topic, camera), daemon=True
+            )
             t.start()
             self._publisher_threads.append(t)
         if self._enable_isaacsim:
@@ -586,7 +781,9 @@ class TeleImageServer:
             if not ready:
                 # A camera that never gives a first frame stays out like one
                 # that failed to open; the others keep serving.
-                logger_mp.error(f"[Image Server] {camera_topic} ready timeout after {timeout}s; the other cameras keep running.")
+                logger_mp.error(
+                    f"[Image Server] {camera_topic} ready timeout after {timeout}s; the other cameras keep running."
+                )
                 continue
             logger_mp.info(f"[Image Server] {camera_topic} is ready.")
 
@@ -600,17 +797,23 @@ class TeleImageServer:
             if camera is None:
                 continue
             if camera.enable_webrtc():
-                t = threading.Thread(target=self._webrtc_pub, args=(camera_topic, camera), daemon=True)
+                t = threading.Thread(
+                    target=self._webrtc_pub, args=(camera_topic, camera), daemon=True
+                )
                 t.start()
                 self._publisher_threads.append(t)
 
             if camera.enable_color_zmq():
-                t = threading.Thread(target=self._color_zmq_pub, args=(camera_topic, camera), daemon=True)
+                t = threading.Thread(
+                    target=self._color_zmq_pub, args=(camera_topic, camera), daemon=True
+                )
                 t.start()
                 self._publisher_threads.append(t)
 
             if camera.enable_depth_zmq():
-                t = threading.Thread(target=self._depth_zmq_pub, args=(camera_topic, camera), daemon=True)
+                t = threading.Thread(
+                    target=self._depth_zmq_pub, args=(camera_topic, camera), daemon=True
+                )
                 t.start()
                 self._publisher_threads.append(t)
 
@@ -626,7 +829,9 @@ class TeleImageServer:
 
 def signal_handler(server, signum, frame):
     """Request server shutdown when a registered process signal arrives."""
-    logger_mp.info(f"[Teleimager] Received signal {signum}, initiating graceful shutdown...")
+    logger_mp.info(
+        f"[Teleimager] Received signal {signum}, initiating graceful shutdown..."
+    )
     server.stop()
 
 
@@ -640,16 +845,18 @@ def run_isaacsim_server(config_path=None, *, streaming_config=None):
 
 def main():
     """Run camera discovery, host setup, or streaming from command-line options."""
-    logger_mp.info(f"[Teleimager] TeleImager v{__version__} on {platform.system()} {platform.machine()}")
+    logger_mp.info(
+        f"[Teleimager] TeleImager v{__version__} on {platform.system()} {platform.machine()}"
+    )
 
     # ANSI colors for --help, only when stdout is a real terminal (skipped when piped/redirected).
     _tty = sys.stdout.isatty()
-    C = (lambda s, code: f"\033[{code}m{s}\033[0m" if _tty else s)
-    head = lambda s: C(s, "1;36")   # bold cyan  — section / step titles
-    cmd  = lambda s: C(s, "1;32")   # bold green — runnable commands
-    flag = lambda s: C(s, "33")     # yellow     — flags / params
-    dim  = lambda s: C(s, "2")      # dim        — notes / hints
-    url  = lambda s: C(s, "4;34")   # underline blue — links
+    C = lambda s, code: f"\033[{code}m{s}\033[0m" if _tty else s
+    head = lambda s: C(s, "1;36")  # bold cyan  — section / step titles
+    cmd = lambda s: C(s, "1;32")  # bold green — runnable commands
+    flag = lambda s: C(s, "33")  # yellow     — flags / params
+    dim = lambda s: C(s, "2")  # dim        — notes / hints
+    url = lambda s: C(s, "4;34")  # underline blue — links
     # $(which ...) survives sudo's secure_path; kept out of the f-string below,
     # which cannot hold a backslash-escaped quote.
     setup_cmd = cmd('sudo "$(which teleimager-server)" --setup-service')
@@ -683,20 +890,82 @@ def main():
         epilog=guide,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument('--setup-permissions', action='store_true', help='Grant camera access to non-root users (run once with sudo), then exit. Installs a udev rule, adds you to the video group, and allows the driver reload without a password.')
-    parser.add_argument('--setup-service', action='store_true', help='Install and enable a systemd unit that starts this server on boot (run once with sudo), then exit. Needs --config; the unit passes it, and --streaming-config / --cert / --key when given, as absolute paths.')
-    parser.add_argument('--user', default=None, metavar='USER', help='(with --setup-permissions or --setup-service) Grant camera access / run the boot service as this account instead of $SUDO_USER. Needed from a root shell (`sudo su -`), where $SUDO_USER is unset.')
-    parser.add_argument('--cf', action='store_true', help='Camera-finder mode: scan and print all connected cameras, then exit.')
-    parser.add_argument('--uvc', action='store_true', help='In --cf, include the UVC (libuvc -> pyuvc) backend in the scan.')
-    parser.add_argument('--v4l2', action='store_true', help='In --cf, include the V4L2 (PyAV) backend in the scan.')
-    parser.add_argument('--gst', action='store_true', help='In --cf, include the GStreamer backend in the scan.')
-    parser.add_argument('--rs', action='store_true', help='In --cf, include the RealSense (pyrealsense2) backend in the scan.')
-    parser.add_argument('--isaacsim', action='store_true', help='Run the server in IsaacSim mode (frames from shared memory instead of physical cameras).')
-    parser.add_argument('--no-affinity', action='store_false', dest='affinity', help='Do not pin the process to specific CPU cores.')
-    parser.add_argument('--config', default=None, metavar='PATH', help='Path to a server YAML (overrides $TELEIMAGER_CONFIG); one of these is required.')
-    parser.add_argument('--streaming-config', default=os.environ.get('TELEIMAGER_STREAMING_CONFIG'), metavar='PATH', help='Unified ZMQ, TCP and WebRTC output settings.')
-    parser.add_argument('--cert', default=None, metavar='PATH', help='Path to the TLS certificate (overrides the default ~/.config/teleimager/cert.pem).')
-    parser.add_argument('--key', default=None, metavar='PATH', help='Path to the TLS private key (overrides the default ~/.config/teleimager/key.pem).')
+    parser.add_argument(
+        "--setup-permissions",
+        action="store_true",
+        help="Grant camera access to non-root users (run once with sudo), then exit. Installs a udev rule, adds you to the video group, and allows the driver reload without a password.",
+    )
+    parser.add_argument(
+        "--setup-service",
+        action="store_true",
+        help="Install and enable a systemd unit that starts this server on boot (run once with sudo), then exit. Needs --config; the unit passes it, and --streaming-config / --cert / --key when given, as absolute paths.",
+    )
+    parser.add_argument(
+        "--user",
+        default=None,
+        metavar="USER",
+        help="(with --setup-permissions or --setup-service) Grant camera access / run the boot service as this account instead of $SUDO_USER. Needed from a root shell (`sudo su -`), where $SUDO_USER is unset.",
+    )
+    parser.add_argument(
+        "--cf",
+        action="store_true",
+        help="Camera-finder mode: scan and print all connected cameras, then exit.",
+    )
+    parser.add_argument(
+        "--uvc",
+        action="store_true",
+        help="In --cf, include the UVC (libuvc -> pyuvc) backend in the scan.",
+    )
+    parser.add_argument(
+        "--v4l2",
+        action="store_true",
+        help="In --cf, include the V4L2 (PyAV) backend in the scan.",
+    )
+    parser.add_argument(
+        "--gst",
+        action="store_true",
+        help="In --cf, include the GStreamer backend in the scan.",
+    )
+    parser.add_argument(
+        "--rs",
+        action="store_true",
+        help="In --cf, include the RealSense (pyrealsense2) backend in the scan.",
+    )
+    parser.add_argument(
+        "--isaacsim",
+        action="store_true",
+        help="Run the server in IsaacSim mode (frames from shared memory instead of physical cameras).",
+    )
+    parser.add_argument(
+        "--no-affinity",
+        action="store_false",
+        dest="affinity",
+        help="Do not pin the process to specific CPU cores.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Path to a server YAML (overrides $TELEIMAGER_CONFIG); one of these is required.",
+    )
+    parser.add_argument(
+        "--streaming-config",
+        default=os.environ.get("TELEIMAGER_STREAMING_CONFIG"),
+        metavar="PATH",
+        help="Unified ZMQ, TCP and WebRTC output settings.",
+    )
+    parser.add_argument(
+        "--cert",
+        default=None,
+        metavar="PATH",
+        help="Path to the TLS certificate (overrides the default ~/.config/teleimager/cert.pem).",
+    )
+    parser.add_argument(
+        "--key",
+        default=None,
+        metavar="PATH",
+        help="Path to the TLS private key (overrides the default ~/.config/teleimager/key.pem).",
+    )
     args = parser.parse_args()
 
     # Host setup runs independently of CPU affinity and opens no camera.
@@ -704,9 +973,18 @@ def main():
         sys.exit(setup_permissions(args.user))
     if args.setup_service:
         if not args.config:
-            parser.error("--setup-service needs --config <server.yaml>, the file the service will serve")
-        sys.exit(setup_service(args.config, args.user, streaming_config=args.streaming_config,
-                               cert=args.cert, key=args.key))
+            parser.error(
+                "--setup-service needs --config <server.yaml>, the file the service will serve"
+            )
+        sys.exit(
+            setup_service(
+                args.config,
+                args.user,
+                streaming_config=args.streaming_config,
+                cert=args.cert,
+                key=args.key,
+            )
+        )
 
     if not args.cf and not args.config and not os.environ.get("TELEIMAGER_CONFIG"):
         parser.error("select a server configuration with --config or TELEIMAGER_CONFIG")
@@ -722,24 +1000,31 @@ def main():
         set_performance_mode(cores=[0, 1, 2])
 
     if args.cf:
-        CameraFinder(enable_uvc=args.uvc,
-                     enable_v4l2=args.v4l2,
-                     enable_gstreamer=args.gst,
-                     enable_realsense=args.rs)
+        CameraFinder(
+            enable_uvc=args.uvc,
+            enable_v4l2=args.v4l2,
+            enable_gstreamer=args.gst,
+            enable_realsense=args.rs,
+        )
         sys.exit(0)
 
-    server_config = load_server_config(args.config, streaming_config=args.streaming_config)
+    server_config = load_server_config(
+        args.config, streaming_config=args.streaming_config
+    )
 
     # WebRTC needs a TLS cert/key pair; verify it up front so a missing cert fails
     # fast here instead of crashing the WebRTC thread on every frame.
-    if any(cfg.get("enable_webrtc", False) for cfg in (server_config.get("camera") or {}).values()):
+    if any(
+        cfg.get("enable_webrtc", False)
+        for cfg in (server_config.get("camera") or {}).values()
+    ):
         for label, p in (("certificate", CERT_PEM_PATH), ("private key", KEY_PEM_PATH)):
             if not p.exists():
                 logger_mp.error(
                     f"[Teleimager] TLS {label} not found at {p}. WebRTC needs a cert/key pair. Either:\n"
                     f"  1) Put cert.pem / key.pem in the default config dir:\n"
                     f"       mkdir -p {CONFIG_DIR}\n"
-                    f"       openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout {CONFIG_DIR / 'key.pem'} -out {CONFIG_DIR / 'cert.pem'} -subj \"/CN=teleimager\"\n"
+                    f'       openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout {CONFIG_DIR / "key.pem"} -out {CONFIG_DIR / "cert.pem"} -subj "/CN=teleimager"\n'
                     f"     (or copy existing ones: cp cert.pem key.pem {CONFIG_DIR}/)\n"
                     f"  2) Point at existing files on the CLI: teleimager-server --cert <path> --key <path>"
                 )

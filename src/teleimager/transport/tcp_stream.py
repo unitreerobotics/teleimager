@@ -15,7 +15,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
 import select
@@ -23,7 +24,6 @@ import socket
 import struct
 import threading
 import time
-from typing import Optional, Tuple
 
 import cv2
 import logging_mp
@@ -35,35 +35,35 @@ from ..frame import fit_frame
 logger_mp = logging_mp.getLogger(__name__)
 logger_mp.setLevel(logging_mp.INFO)
 
-OPEN_CAMERA = "OPEN_CAMERA"
 CLOSE_CAMERA = "CLOSE_CAMERA"
 DEFAULT_STREAM_NAME = "robotree"
-DEFAULT_WIDTH = 1280
-DEFAULT_HEIGHT = 960
 DEFAULT_FPS = 30
 DEFAULT_BITRATE = 5_000_000
-
-# Protocol version two: the App sends OPEN_STREAM with JSON, and each video
-# connection starts with a stream-info message before any H264 data.
-OPEN_STREAM = "OPEN_STREAM"
-REQUEST_KEYFRAME = "REQUEST_KEYFRAME"
-STREAM_INFO_MAGIC = b"RTSI"
-STREAM_PROTOCOL_VERSION = 2
-RENDER_MODES = ("immersive", "window")
-DEFAULT_EYE_SHAPE = (960, 1280)
+# Frame size used while a camera's own shape is unknown, and the configured
+# upper limit of one immersive eye.
+DEFAULT_FRAME_SHAPE = (960, 1280)
 DEFAULT_MAX_BITRATE = 20_000_000
 DEFAULT_MIN_BITRATE = 4_000_000
 DEFAULT_VBV_SECONDS = 0.04
 DEFAULT_PRESET = "superfast"
 DEFAULT_THREADS = 4
 SUPPORTED_CODECS = ("h264",)
-HEAD_ROLES = ("head_left", "head_right")
-QUAD_ROLES = ("head_left", "head_right", "wrist_left", "wrist_right")
+RENDER_MODES = ("immersive", "window")
+
+# Protocol version three: the App sends OPEN_STREAM with JSON naming the camera
+# to show, and every video connection starts with a stream-info message that
+# lists the cameras the App can switch between.
+HEAD_SOURCE = "head"
+LAYOUT_SINGLE = "single"
+LAYOUT_STEREO = "stereo"
+OPEN_STREAM = "OPEN_STREAM"
+REQUEST_KEYFRAME = "REQUEST_KEYFRAME"
+STREAM_INFO_MAGIC = b"RTSI"
+STREAM_PROTOCOL_VERSION = 3
 
 _MAX_COMMAND_BYTES = 64
 _MAX_PAYLOAD_BYTES = 64 * 1024
 _MAX_CONTROL_PACKET_BYTES = 4 + _MAX_COMMAND_BYTES + 4 + _MAX_PAYLOAD_BYTES
-_CAMERA_REQUEST_HEADER = struct.Struct("<7i")
 # Linux TCP_NOTSENT_LOWAT; the socket module does not export the constant.
 _TCP_NOTSENT_LOWAT = getattr(socket, "TCP_NOTSENT_LOWAT", 25)
 _KEYFRAME_MIN_INTERVAL = 0.5  # seconds between honored keyframe requests
@@ -73,178 +73,48 @@ _ALIGNMENT = 16  # H264 macroblock size; avoids decoder padding rows
 
 
 @dataclass(frozen=True)
-class CameraStreamRequest:
-    """Store requested dimensions, frame rate, bitrate, stream name, and destination."""
+class StreamSettings:
+    """Store the encoder and layout settings of the App stream.
 
-    width: int
-    height: int
+    Attributes:
+        fps: Nominal frame rate.
+        window_shape: (height, width) used while a camera's shape is unknown.
+        window_bitrate: Window budget in bits per second.
+        eye_shape: (height, width) upper limit of one immersive eye.
+        stereo_bitrate: Immersive budget in bits per second.
+        min_bitrate: Floor of bitrate adaptation.
+        codecs: Server codecs in preference order.
+    """
+
     fps: int
-    bitrate: int
-    camera: str
-    host: str
-    port: int
+    window_shape: tuple[int, int]
+    window_bitrate: int
+    eye_shape: tuple[int, int]
+    stereo_bitrate: int
+    min_bitrate: int
+    codecs: tuple[str, ...]
 
 
-def parse_camera_stream_request(payload: bytes) -> CameraStreamRequest:
-    """Parse the App's version-one camera request payload.
+def read_stream_settings(video_config: dict | None) -> StreamSettings:
+    """Return the App stream settings of a ``tcp`` streaming section.
 
-    The payload starts with 0xCAFE and a version byte, followed by seven
-    little-endian integers and two one-byte-length UTF-8 strings.
-
-    Raises:
-        ValueError: The payload is malformed or contains invalid stream settings.
+    Missing fields take their default, so a request never depends on an
+    optional streaming file.
     """
-    if len(payload) < 3 + _CAMERA_REQUEST_HEADER.size:
-        raise ValueError("Camera stream request is too short.")
-    if payload[:2] != b"\xca\xfe":
-        raise ValueError("Camera stream request has invalid magic bytes.")
-    if payload[2] != 1:
-        raise ValueError(
-            f"Unsupported camera stream protocol version: {payload[2]}."
-        )
-
-    (
-        width,
-        height,
-        fps,
-        bitrate,
-        _enable_mv_hevc,
-        _render_mode,
-        port,
-    ) = _CAMERA_REQUEST_HEADER.unpack_from(payload, 3)
-    offset = 3 + _CAMERA_REQUEST_HEADER.size
-    camera, offset = _read_compact_string(payload, offset)
-    host, offset = _read_compact_string(payload, offset)
-    if offset != len(payload):
-        raise ValueError("Camera stream request contains trailing bytes.")
-
-    if width <= 0 or height <= 0 or fps <= 0 or bitrate <= 0:
-        raise ValueError("Camera stream dimensions, FPS, and bitrate must be positive.")
-    if not 0 < port <= 65535:
-        raise ValueError(f"Invalid camera stream port: {port}.")
-
-    return CameraStreamRequest(
-        width=width,
-        height=height,
-        fps=fps,
-        bitrate=bitrate,
-        camera=camera,
-        host=host,
-        port=port,
+    video = video_config or {}
+    eye_shape = video.get("eye_shape", DEFAULT_FRAME_SHAPE)
+    return StreamSettings(
+        fps=int(video.get("fps", DEFAULT_FPS)),
+        window_shape=(
+            int(video.get("height", DEFAULT_FRAME_SHAPE[0])),
+            int(video.get("width", DEFAULT_FRAME_SHAPE[1])),
+        ),
+        window_bitrate=int(video.get("bitrate", DEFAULT_BITRATE)),
+        eye_shape=(int(eye_shape[0]), int(eye_shape[1])),
+        stereo_bitrate=int(video.get("max_bitrate", DEFAULT_MAX_BITRATE)),
+        min_bitrate=int(video.get("min_bitrate", DEFAULT_MIN_BITRATE)),
+        codecs=tuple(video.get("codecs", SUPPORTED_CODECS)),
     )
-
-
-def compose_camera_mosaic(
-    head: np.ndarray,
-    left_wrist: np.ndarray,
-    right_wrist: np.ndarray,
-    width: int = DEFAULT_WIDTH,
-    height: int = DEFAULT_HEIGHT,
-) -> np.ndarray:
-    """Return a BGR mosaic with the head above the left and right wrists.
-
-    Dimensions are rounded down to even values with a minimum of two pixels.
-    The head occupies roughly the upper two thirds; each wrist fills half of
-    the remaining strip. Inputs are resized to fill their regions.
-    """
-    for name, frame in (
-        ("head", head),
-        ("left wrist", left_wrist),
-        ("right wrist", right_wrist),
-    ):
-        if not isinstance(frame, np.ndarray):
-            raise TypeError(f"{name} camera frame must be a numpy array.")
-        if frame.ndim != 3 or frame.shape[2] != 3:
-            raise ValueError(f"{name} camera frame must have three color channels.")
-
-    width = max(2, int(width) & ~1)
-    height = max(2, int(height) & ~1)
-    head_height = (height * 2 // 3) & ~1
-    wrist_height = height - head_height
-    half_width = width // 2
-
-    mosaic = np.empty((height, width, 3), dtype=np.uint8)
-    mosaic[:head_height] = cv2.resize(head, (width, head_height))
-    mosaic[head_height:, :half_width] = cv2.resize(
-        left_wrist,
-        (half_width, wrist_height),
-    )
-    mosaic[head_height:, half_width:] = cv2.resize(
-        right_wrist,
-        (width - half_width, wrist_height),
-    )
-    return mosaic
-
-
-def compose_camera_output(
-    frames: tuple[Optional[np.ndarray], ...],
-    width: int = DEFAULT_WIDTH,
-    height: int = DEFAULT_HEIGHT,
-    layout: str = "default",
-) -> np.ndarray:
-    """Compose BGR camera frames for the requested App layout.
-
-    Args:
-        frames: One frame or (head, left wrist, right wrist) for default;
-            (left eye, right eye, left wrist, right wrist) for stereo_quad.
-        width: Composite output width; a single default frame is returned as is.
-        height: Composite output height; a single default frame is returned as is.
-        layout: default or stereo_quad. Only stereo_quad accepts missing frames.
-
-    Returns:
-        A BGR array. stereo_quad preserves aspect ratio within each tile and
-        uses labeled placeholders for None inputs.
-
-    Raises:
-        TypeError: A default-layout input is not an array.
-        ValueError: The layout, frame count, or image shape is invalid.
-    """
-    if layout == "stereo_quad":
-        if len(frames) != 4:
-            raise ValueError("stereo_quad requires left eye, right eye, left wrist, and right wrist.")
-        width = max(4, int(width) & ~1)
-        height = max(4, int(height) & ~1)
-        tile_width, tile_height = width // 2, height // 2
-        output = np.zeros((height, width, 3), dtype=np.uint8)
-        for index, frame in enumerate(frames):
-            x, y = (index % 2) * tile_width, (index // 2) * tile_height
-            if frame is None:
-                font_scale = min(tile_width / 400, tile_height / 200)
-                thickness = max(1, round(font_scale * 2))
-                (text_width, text_height), _ = cv2.getTextSize(
-                    "nocarema", cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
-                )
-                cv2.putText(output, "nocarema",
-                            (x + (tile_width - text_width) // 2, y + (tile_height + text_height) // 2),
-                            cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
-                continue
-            if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
-                raise ValueError("camera frame must be a BGR array.")
-            scale = min(tile_width / frame.shape[1], tile_height / frame.shape[0])
-            resized_width = max(1, round(frame.shape[1] * scale))
-            resized_height = max(1, round(frame.shape[0] * scale))
-            x += (tile_width - resized_width) // 2
-            y += (tile_height - resized_height) // 2
-            output[y:y + resized_height, x:x + resized_width] = cv2.resize(frame, (resized_width, resized_height))
-        return output
-    if layout != "default":
-        raise ValueError(f"Unknown App stream layout: {layout}")
-    if len(frames) == 1:
-        frame = frames[0]
-        if not isinstance(frame, np.ndarray):
-            raise TypeError("camera frame must be a numpy array.")
-        if frame.ndim != 3 or frame.shape[2] != 3:
-            raise ValueError("camera frame must have three color channels.")
-        return frame
-    if len(frames) == 3:
-        return compose_camera_mosaic(
-            frames[0],
-            frames[1],
-            frames[2],
-            width=width,
-            height=height,
-        )
-    raise ValueError("App stream requires one camera or three cameras.")
 
 
 @dataclass(frozen=True)
@@ -252,39 +122,38 @@ class StreamRequest:
     """Store one App stream request in protocol-independent form.
 
     Attributes:
-        version: 1 for OPEN_CAMERA, 2 for OPEN_STREAM.
-        request_id: App request counter; 0 for version one.
+        request_id: App request counter.
         camera: Requested stream name.
         host: Video destination host; empty selects the control peer.
         port: Video destination TCP port on the App.
-        render_mode: ``immersive`` or ``window``; version one is ``window``.
+        render_mode: ``immersive`` or ``window``.
+        source: Camera to show in window mode; empty for the immersive view.
         decoders: (codec, max_width, max_height) the App can decode.
-        width: Version-one requested width; 0 for version two.
-        height: Version-one requested height; 0 for version two.
     """
 
-    version: int
     request_id: int
     camera: str
     host: str
     port: int
     render_mode: str
-    decoders: Tuple[Tuple[str, int, int], ...]
-    width: int = 0
-    height: int = 0
+    source: str
+    decoders: tuple[tuple[str, int, int], ...]
 
 
 @dataclass(frozen=True)
 class StreamGeometry:
-    """Describe the encoded frame and where each camera role sits in it.
+    """Describe the encoded frame and the cameras the App can switch to.
 
     Attributes:
         codec: Encoder codec name, currently ``h264``.
         width: Encoded width in pixels.
         height: Encoded height in pixels.
         fps: Nominal frame rate.
-        layout: ``stereo`` (both eyes side by side) or ``quad`` (2x2 grid).
-        rects: (role, (x, y, width, height)) with a top-left origin.
+        layout: ``single`` (one camera fills the frame) or ``stereo`` (both
+            eyes side by side).
+        source: Camera the frame shows.
+        rects: (role, (x, y, width, height)) of each region, top-left origin.
+        cameras: Camera sources the App can request, in display order.
         bitrate: Bitrate budget in bits per second.
     """
 
@@ -293,10 +162,12 @@ class StreamGeometry:
     height: int
     fps: int
     layout: str
-    rects: Tuple[Tuple[str, Tuple[int, int, int, int]], ...]
+    source: str
+    rects: tuple[tuple[str, tuple[int, int, int, int]], ...]
+    cameras: tuple[str, ...]
     bitrate: int
 
-    def rect(self, role: str) -> Optional[Tuple[int, int, int, int]]:
+    def rect(self, role: str) -> tuple[int, int, int, int] | None:
         """Return the pixel rectangle of role, or None if the role is absent."""
         for name, rect in self.rects:
             if name == role:
@@ -304,7 +175,7 @@ class StreamGeometry:
         return None
 
     def stream_info(self, request_id: int) -> bytes:
-        """Return the RTSI message that starts a version-two video connection."""
+        """Return the RTSI message that starts a video connection."""
         info = {
             "version": STREAM_PROTOCOL_VERSION,
             "request_id": request_id,
@@ -314,13 +185,17 @@ class StreamGeometry:
             "fps": self.fps,
             "bitrate": self.bitrate,
             "layout": self.layout,
+            "source": self.source,
+            "cameras": list(self.cameras),
             "rects": {role: list(rect) for role, rect in self.rects},
         }
-        return STREAM_INFO_MAGIC + json.dumps(info, separators=(",", ":")).encode("utf-8")
+        return STREAM_INFO_MAGIC + json.dumps(info, separators=(",", ":")).encode(
+            "utf-8"
+        )
 
 
 def parse_stream_request(payload: bytes) -> StreamRequest:
-    """Parse a version-two OPEN_STREAM JSON payload.
+    """Parse an OPEN_STREAM JSON payload.
 
     Raises:
         ValueError: The payload is not valid JSON or a field is invalid.
@@ -342,6 +217,11 @@ def parse_stream_request(payload: bytes) -> StreamRequest:
     render_mode = data.get("render_mode")
     if render_mode not in RENDER_MODES:
         raise ValueError(f"OPEN_STREAM render_mode must be one of {RENDER_MODES!r}.")
+    source = data.get("source", "")
+    if not isinstance(source, str):
+        raise ValueError("OPEN_STREAM source must be a string.")
+    if render_mode == "window" and not source:
+        raise ValueError("OPEN_STREAM source must name a camera in window mode.")
     host = data.get("host", "")
     if not isinstance(host, str):
         raise ValueError("OPEN_STREAM host must be a string.")
@@ -356,16 +236,24 @@ def parse_stream_request(payload: bytes) -> StreamRequest:
         if not isinstance(codec, str) or not isinstance(limits, dict):
             raise ValueError("OPEN_STREAM decoders must map codec names to objects.")
         max_width, max_height = limits.get("max_width"), limits.get("max_height")
-        if type(max_width) is not int or type(max_height) is not int or max_width < _ALIGNMENT or max_height < _ALIGNMENT:
-            raise ValueError(f"OPEN_STREAM decoder {codec!r} needs positive max_width and max_height.")
+        if (
+            type(max_width) is not int
+            or type(max_height) is not int
+            or max_width < _ALIGNMENT
+            or max_height < _ALIGNMENT
+        ):
+            raise ValueError(
+                f"OPEN_STREAM decoder {codec!r} needs max_width and max_height "
+                f"of at least {_ALIGNMENT}."
+            )
         parsed.append((codec, max_width, max_height))
     return StreamRequest(
-        version=STREAM_PROTOCOL_VERSION,
         request_id=request_id,
         camera=camera,
         host=host,
         port=port,
         render_mode=render_mode,
+        source=source,
         decoders=tuple(parsed),
     )
 
@@ -373,63 +261,96 @@ def parse_stream_request(payload: bytes) -> StreamRequest:
 def select_stream_geometry(
     request: StreamRequest,
     *,
-    fps: int,
-    quad_shape: Tuple[int, int],
-    quad_bitrate: int,
-    eye_shape: Tuple[int, int],
-    stereo_bitrate: int,
-    eye_source_shape: Optional[Tuple[int, int]],
-    codecs: Tuple[str, ...] = SUPPORTED_CODECS,
-) -> Optional[StreamGeometry]:
+    cameras: tuple[str, ...],
+    source_shape: Callable[[str], tuple[int, int] | None],
+    eye_source_shape: Callable[[], tuple[int, int] | None],
+    settings: StreamSettings,
+) -> StreamGeometry | None:
     """Choose the encoded frame for a request; return None if no codec matches.
 
-    Window mode and version one use the configured 2x2 quad. Immersive mode
-    places both eyes side by side; each eye is the smallest of the eye source,
-    the configured eye shape and half the App decoder width (full height),
-    rounded down to whole 16-pixel blocks.
+    The immersive view places both eyes side by side; each eye is the smallest
+    of the head eye, the configured eye limit and half the App decoder width,
+    rounded down to whole 16-pixel blocks. The window view fills the frame with
+    the requested camera, scaled down to the App decoder limits with its
+    aspect ratio kept. Both carry the camera list, so the App can offer a
+    switch between them.
 
     Args:
         request: Parsed App request.
-        fps: Nominal stream frame rate.
-        quad_shape: (height, width) of the quad layout.
-        quad_bitrate: Bitrate budget of the quad layout.
-        eye_shape: (height, width) upper limit of one eye.
-        stereo_bitrate: Bitrate budget of the stereo layout.
-        eye_source_shape: (height, width) of one decoded head eye, or None if
-            unknown; unknown sources use the configured eye shape.
-        codecs: Server codecs in preference order.
+        cameras: Camera sources the App can show, in display order.
+        source_shape: (height, width) of the frame a source shows, or None.
+        eye_source_shape: (height, width) of one decoded head eye, or None.
+        settings: Encoder and layout settings.
     """
     limits = {codec: (width, height) for codec, width, height in request.decoders}
-    codec = next((name for name in codecs if name in limits), None)
+    codec = next((name for name in settings.codecs if name in limits), None)
     if codec is None:
         return None
     max_width, max_height = limits[codec]
-    if request.version == 1 or request.render_mode == "window":
-        height, width = quad_shape
-        if request.version == 1:
-            height, width = request.height, request.width
-        width, height = max(2, width & ~1), max(2, height & ~1)
-        tile_width, tile_height = width // 2, height // 2
-        rects = tuple(
-            (role, ((index % 2) * tile_width, (index // 2) * tile_height, tile_width, tile_height))
-            for index, role in enumerate(QUAD_ROLES)
+    if request.render_mode == "immersive":
+        eye_height, eye_width = _eye_shape(
+            eye_source_shape(), settings.eye_shape, max_width // 2, max_height
         )
-        return StreamGeometry(codec=codec, width=width, height=height, fps=fps,
-                              layout="quad", rects=rects, bitrate=quad_bitrate)
-    eye_height, eye_width = eye_shape
-    if eye_source_shape is not None:
-        eye_height = min(eye_height, eye_source_shape[0])
-        eye_width = min(eye_width, eye_source_shape[1])
-    eye_width = min(eye_width, max_width // 2)
-    eye_height = min(eye_height, max_height)
-    eye_width = max(_ALIGNMENT, eye_width - eye_width % _ALIGNMENT)
-    eye_height = max(_ALIGNMENT, eye_height - eye_height % _ALIGNMENT)
-    rects = (
-        ("head_left", (0, 0, eye_width, eye_height)),
-        ("head_right", (eye_width, 0, eye_width, eye_height)),
+        rects = (
+            ("head_left", (0, 0, eye_width, eye_height)),
+            ("head_right", (eye_width, 0, eye_width, eye_height)),
+        )
+        layout, source = LAYOUT_STEREO, HEAD_SOURCE
+        width, height, bitrate = 2 * eye_width, eye_height, settings.stereo_bitrate
+    else:
+        shape = source_shape(request.source)
+        if shape is None or not shape[0] or not shape[1]:
+            shape = settings.window_shape
+        height, width = _fit_shape(shape, max_width, max_height)
+        rects = ((request.source, (0, 0, width, height)),)
+        layout, source, bitrate = LAYOUT_SINGLE, request.source, settings.window_bitrate
+    return StreamGeometry(
+        codec=codec,
+        width=width,
+        height=height,
+        fps=settings.fps,
+        layout=layout,
+        source=source,
+        rects=rects,
+        cameras=cameras,
+        bitrate=bitrate,
     )
-    return StreamGeometry(codec=codec, width=2 * eye_width, height=eye_height, fps=fps,
-                          layout="stereo", rects=rects, bitrate=stereo_bitrate)
+
+
+def _eye_shape(
+    source_shape: tuple[int, int] | None,
+    eye_shape: tuple[int, int],
+    max_width: int,
+    max_height: int,
+) -> tuple[int, int]:
+    """Return the (height, width) of one immersive eye, in 16-pixel blocks."""
+    height, width = eye_shape
+    if source_shape is not None:
+        height = min(height, source_shape[0])
+        width = min(width, source_shape[1])
+    width = min(width, max_width)
+    height = min(height, max_height)
+    return (
+        max(_ALIGNMENT, height - height % _ALIGNMENT),
+        max(_ALIGNMENT, width - width % _ALIGNMENT),
+    )
+
+
+def _fit_shape(
+    shape: tuple[int, int],
+    max_width: int,
+    max_height: int,
+) -> tuple[int, int]:
+    """Return the (height, width) of one camera scaled into the decoder limits.
+
+    The aspect ratio is kept, a frame smaller than the limits is not enlarged,
+    and both sides are rounded down to whole 16-pixel blocks.
+    """
+    height, width = shape
+    scale = min(max_width / width, max_height / height, 1.0)
+    width = max(_ALIGNMENT, int(width * scale) // _ALIGNMENT * _ALIGNMENT)
+    height = max(_ALIGNMENT, int(height * scale) // _ALIGNMENT * _ALIGNMENT)
+    return height, width
 
 
 def compose_stream_frame(
@@ -449,20 +370,33 @@ def compose_stream_frame(
             continue
         if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("camera frame must be a BGR array.")
-        output[y:y + height, x:x + width] = fit_frame(frame, width, height)
+        output[y : y + height, x : x + width] = fit_frame(frame, width, height)
     return output
 
 
-def _draw_placeholder(output: np.ndarray, x: int, y: int, width: int, height: int) -> None:
+def _draw_placeholder(
+    output: np.ndarray,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> None:
     """Write the "nocarema" label centered in one black tile."""
     font_scale = min(width / 400, height / 200)
     thickness = max(1, round(font_scale * 2))
     (text_width, text_height), _ = cv2.getTextSize(
         "nocarema", cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
     )
-    cv2.putText(output, "nocarema",
-                (x + (width - text_width) // 2, y + (height + text_height) // 2),
-                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+    cv2.putText(
+        output,
+        "nocarema",
+        (x + (width - text_width) // 2, y + (height + text_height) // 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (255, 255, 255),
+        thickness,
+        cv2.LINE_AA,
+    )
 
 
 class BitrateController:
@@ -504,7 +438,10 @@ class BitrateController:
         """Record one observation and return the possibly changed target."""
         if congested:
             self._last_congestion = now
-            if now - self._last_change >= self.decrease_interval and self.target > self.minimum:
+            if (
+                now - self._last_change >= self.decrease_interval
+                and self.target > self.minimum
+            ):
                 self.target = max(self.minimum, int(self.target * self.decrease_factor))
                 self._last_change = now
         elif (
@@ -520,10 +457,11 @@ class BitrateController:
 class TcpStreamServer:
     """Serve App control requests and stream H264 over a separate TCP connection.
 
-    The control thread only records requests. OPEN_CAMERA (version one) gets
-    the configured 2x2 quad. OPEN_STREAM (version two) gets a geometry chosen
-    from the render mode, the App decoder limits and the head camera size,
-    announced by an RTSI message at the start of each video connection.
+    The control thread only records requests. Each OPEN_STREAM names a camera
+    source and a render mode; the server answers with a window geometry for
+    that camera or, for the immersive view, both head eyes side by side. Every
+    video connection starts with an RTSI message that announces the encoded
+    frame and lists the cameras the App can switch between.
 
     One stream thread, the caller of pump() and send_frame(), owns the encoder
     and the non-blocking video socket; it never holds the lock while it
@@ -539,9 +477,10 @@ class TcpStreamServer:
         control_host: str = "0.0.0.0",
         control_port: int = 13579,
         stream_name: str = DEFAULT_STREAM_NAME,
-        video_config: Optional[dict] = None,
-        stereo_enabled: bool = False,
-        eye_source_shape=None,
+        video_config: dict | None = None,
+        cameras: tuple[str, ...] = (),
+        source_shape: Callable[[str], tuple[int, int] | None] | None = None,
+        eye_source_shape: Callable[[], tuple[int, int] | None] | None = None,
     ) -> None:
         """Prepare control and encoder state without opening sockets.
 
@@ -549,10 +488,11 @@ class TcpStreamServer:
             control_host: Local address for the App control listener.
             control_port: Local control port.
             stream_name: Camera name accepted in App requests.
-            video_config: Optional App stream settings (the ``app_stream``
-                mapping); version-one requests must match its width and height.
-            stereo_enabled: Accept version-two OPEN_STREAM requests; the
-                server enables it when head camera roles are configured.
+            video_config: Optional App stream settings (the ``tcp`` section).
+            cameras: Camera sources the App can show, in display order;
+                ``head`` stands for the head view of both eyes.
+            source_shape: Callable returning the (height, width) of the frame a
+                camera source shows, or None while unknown.
             eye_source_shape: Callable returning the (height, width) of one
                 decoded head eye, or None while unknown.
         """
@@ -560,34 +500,28 @@ class TcpStreamServer:
         self.control_port = int(control_port)
         self.stream_name = stream_name
         self.video_config = dict(video_config) if video_config is not None else None
-        video = self.video_config or {}
-        self.fps = int(video.get("fps", DEFAULT_FPS))
-        self.quad_shape = (int(video.get("height", DEFAULT_HEIGHT)), int(video.get("width", DEFAULT_WIDTH)))
-        self.quad_bitrate = int(video.get("bitrate", DEFAULT_BITRATE))
-        self.stereo_bitrate = int(video.get("max_bitrate", DEFAULT_MAX_BITRATE))
-        self.min_bitrate = int(video.get("min_bitrate", DEFAULT_MIN_BITRATE))
-        self.eye_shape = tuple(int(value) for value in video.get("eye_shape", DEFAULT_EYE_SHAPE))
-        self.codecs = tuple(video.get("codecs", SUPPORTED_CODECS))
-        self.stereo_enabled = stereo_enabled
+        self.settings = read_stream_settings(self.video_config)
+        self.cameras = tuple(cameras)
+        self._source_shape = source_shape or (lambda source: None)
         self._eye_source_shape = eye_source_shape or (lambda: None)
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
-        self._listener: Optional[socket.socket] = None
-        self._control_client: Optional[socket.socket] = None
-        self._control_thread: Optional[threading.Thread] = None
+        self._listener: socket.socket | None = None
+        self._control_client: socket.socket | None = None
+        self._control_thread: threading.Thread | None = None
         # Control state, guarded by the lock.
-        self._request: Optional[StreamRequest] = None
-        self._geometry: Optional[StreamGeometry] = None
+        self._request: StreamRequest | None = None
+        self._geometry: StreamGeometry | None = None
         self._generation = 0
         self._keyframe_requested = False
         self._last_keyframe_request = float("-inf")
         # Stream state, owned by the stream thread.
-        self._stream_socket: Optional[socket.socket] = None
+        self._stream_socket: socket.socket | None = None
         self._codec = None
         self._pending = bytearray()
-        self._active_generation: Optional[int] = None
+        self._active_generation: int | None = None
         self._next_connect_time = 0.0
-        self._controller: Optional[BitrateController] = None
+        self._controller: BitrateController | None = None
         self._stream_started_at = 0.0
         self._last_pts = -1
         self._last_progress = 0.0
@@ -610,7 +544,7 @@ class TcpStreamServer:
         with self._lock:
             return self._request is not None and self._stream_socket is not None
 
-    def snapshot(self) -> Tuple[int, Optional[StreamRequest], Optional[StreamGeometry]]:
+    def snapshot(self) -> tuple[int, StreamRequest | None, StreamGeometry | None]:
         """Return the request generation, the active request and its geometry."""
         with self._lock:
             return self._generation, self._request, self._geometry
@@ -658,9 +592,11 @@ class TcpStreamServer:
         now = time.monotonic()
         state = self._step(now)
         self._log_stats(now)
-        return state is not None and self._stream_socket is not None and not self._pending
+        return (
+            state is not None and self._stream_socket is not None and not self._pending
+        )
 
-    def send_frame(self, bgr_frame: np.ndarray, generation: Optional[int] = None) -> bool:
+    def send_frame(self, bgr_frame: np.ndarray, generation: int | None = None) -> bool:
         """Encode one BGR frame and queue length-prefixed H264 packets.
 
         The frame is skipped before encoding while the previous frame is still
@@ -751,7 +687,7 @@ class TcpStreamServer:
             while not self._stop_event.is_set():
                 try:
                     client, address = listener.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 except OSError:
                     break
@@ -764,7 +700,9 @@ class TcpStreamServer:
                         old_client.close()
                     except OSError:
                         pass
-                logger_mp.info("[App Stream] Robotree App connected from %s.", address[0])
+                logger_mp.info(
+                    "[App Stream] Robotree App connected from %s.", address[0]
+                )
                 self._handle_control_client(client, address[0])
         finally:
             with self._lock:
@@ -787,13 +725,10 @@ class TcpStreamServer:
                 if message is None:
                     break
                 command, payload = message
-                if command == OPEN_CAMERA:
-                    self._accept_camera_request(parse_camera_stream_request(payload), peer_host)
-                elif command == OPEN_STREAM:
-                    if not self.stereo_enabled:
-                        logger_mp.warning("[App Stream] OPEN_STREAM needs head camera roles; ignoring it.")
-                        continue
-                    self._accept_stream_request(parse_stream_request(payload), peer_host)
+                if command == OPEN_STREAM:
+                    self._accept_stream_request(
+                        parse_stream_request(payload), peer_host
+                    )
                 elif command == REQUEST_KEYFRAME:
                     self._accept_keyframe_request(payload)
                 elif command == CLOSE_CAMERA:
@@ -819,83 +754,82 @@ class TcpStreamServer:
             except OSError:
                 pass
 
-    def _accept_camera_request(self, camera_request: CameraStreamRequest, peer_host: str) -> None:
-        """Record a version-one request for the configured quad if it matches."""
-        if camera_request.camera != self.stream_name:
-            logger_mp.warning("[App Stream] Ignoring unsupported stream %r.", camera_request.camera)
-            return
-        width, height = camera_request.width, camera_request.height
-        if self.video_config is not None:
-            if (height, width) != self.quad_shape:
-                logger_mp.warning(
-                    "[App Stream] Requested dimensions %dx%d do not match configured %dx%d.",
-                    width, height, self.quad_shape[1], self.quad_shape[0],
-                )
-                return
-            fps, bitrate = self.fps, self.quad_bitrate
-        else:
-            fps, bitrate = camera_request.fps, camera_request.bitrate
-        request = StreamRequest(
-            version=1, request_id=0, camera=camera_request.camera,
-            host=camera_request.host or peer_host, port=camera_request.port,
-            render_mode="window", decoders=(("h264", width, height),),
-            width=width, height=height,
-        )
-        geometry = select_stream_geometry(
-            request, fps=fps, quad_shape=(height, width), quad_bitrate=bitrate,
-            eye_shape=self.eye_shape, stereo_bitrate=self.stereo_bitrate,
-            eye_source_shape=None,
-        )
-        with self._lock:
-            self._set_request_locked(request, geometry)
-        logger_mp.info(
-            "[App Stream] Requested stream %s at %dx%d@%dfps to %s:%d.",
-            request.camera, geometry.width, geometry.height, geometry.fps, request.host, request.port,
-        )
-
     def _accept_stream_request(self, request: StreamRequest, peer_host: str) -> None:
-        """Record a version-two request with the geometry chosen for it."""
+        """Record a request with the geometry chosen for it."""
         if request.camera != self.stream_name:
-            logger_mp.warning("[App Stream] Ignoring unsupported stream %r.", request.camera)
+            logger_mp.warning(
+                "[App Stream] Ignoring unsupported stream %r.", request.camera
+            )
             return
         if not request.host:
-            request = StreamRequest(**{**request.__dict__, "host": peer_host})
+            request = replace(request, host=peer_host)
+        if request.render_mode == "immersive" and HEAD_SOURCE not in self.cameras:
+            logger_mp.warning(
+                "[App Stream] This robot has no head camera; "
+                "ignoring the immersive view."
+            )
+            return
+        if request.render_mode == "window" and request.source not in self.cameras:
+            logger_mp.warning(
+                "[App Stream] Unknown camera source %r; available: %s.",
+                request.source,
+                list(self.cameras),
+            )
+            return
         geometry = select_stream_geometry(
-            request, fps=self.fps, quad_shape=self.quad_shape, quad_bitrate=self.quad_bitrate,
-            eye_shape=self.eye_shape, stereo_bitrate=self.stereo_bitrate,
-            eye_source_shape=self._eye_source_shape(), codecs=self.codecs,
+            request,
+            cameras=self.cameras,
+            source_shape=self._source_shape,
+            eye_source_shape=self._eye_source_shape,
+            settings=self.settings,
         )
         if geometry is None:
             logger_mp.warning(
                 "[App Stream] No common codec: App decodes %s, server encodes %s.",
-                [codec for codec, _, _ in request.decoders], list(self.codecs),
+                [codec for codec, _, _ in request.decoders],
+                list(self.settings.codecs),
             )
             return
         with self._lock:
             self._set_request_locked(request, geometry)
         logger_mp.info(
-            "[App Stream] Requested %s stream #%d: %s %dx%d@%dfps up to %.1f Mbps to %s:%d.",
-            request.render_mode, request.request_id, geometry.layout, geometry.width,
-            geometry.height, geometry.fps, geometry.bitrate / 1e6, request.host, request.port,
+            "[App Stream] Requested %s view #%d: %s %s %dx%d@%dfps "
+            "up to %.1f Mbps to %s:%d.",
+            request.render_mode,
+            request.request_id,
+            request.source,
+            geometry.layout,
+            geometry.width,
+            geometry.height,
+            geometry.fps,
+            geometry.bitrate / 1e6,
+            request.host,
+            request.port,
         )
 
     def _accept_keyframe_request(self, payload: bytes) -> None:
-        """Flag a keyframe for the matching version-two request, rate-limited."""
+        """Flag a keyframe for the matching request, rate-limited."""
         try:
             request_id = json.loads(payload.decode("utf-8")).get("request_id")
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-            raise ValueError("REQUEST_KEYFRAME payload must be a JSON object.") from None
+            raise ValueError(
+                "REQUEST_KEYFRAME payload must be a JSON object."
+            ) from None
         now = time.monotonic()
         with self._lock:
             request = self._request
-            if request is None or request.version != STREAM_PROTOCOL_VERSION or request.request_id != request_id:
+            if request is None or request.request_id != request_id:
                 return
             if now - self._last_keyframe_request < _KEYFRAME_MIN_INTERVAL:
                 return
             self._last_keyframe_request = now
             self._keyframe_requested = True
 
-    def _set_request_locked(self, request: Optional[StreamRequest], geometry: Optional[StreamGeometry]) -> None:
+    def _set_request_locked(
+        self,
+        request: StreamRequest | None,
+        geometry: StreamGeometry | None,
+    ) -> None:
         """Replace the request and start a new generation; lock required."""
         self._request = request
         self._geometry = geometry if request is not None else None
@@ -925,7 +859,10 @@ class TcpStreamServer:
             except OSError as exc:
                 self._next_connect_time = now + 1.0
                 logger_mp.warning(
-                    "[App Stream] Cannot connect to %s:%d: %s", request.host, request.port, exc,
+                    "[App Stream] Cannot connect to %s:%d: %s",
+                    request.host,
+                    request.port,
+                    exc,
                 )
         if self._stream_socket is not None:
             try:
@@ -936,8 +873,13 @@ class TcpStreamServer:
                 self._next_connect_time = now + 1.0
         return generation, request, geometry, force_keyframe
 
-    def _connect(self, request: StreamRequest, geometry: StreamGeometry, now: float) -> None:
-        """Connect the video socket and queue the RTSI message for version two."""
+    def _connect(
+        self,
+        request: StreamRequest,
+        geometry: StreamGeometry,
+        now: float,
+    ) -> None:
+        """Connect the video socket and queue the RTSI message."""
         sock = socket.create_connection((request.host, request.port), timeout=1.0)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -954,18 +896,24 @@ class TcpStreamServer:
             raise
         self._stream_socket = sock
         self._pending = bytearray()
-        if request.version == STREAM_PROTOCOL_VERSION:
-            info = geometry.stream_info(request.request_id)
-            self._pending += len(info).to_bytes(4, "big") + info
+        info = geometry.stream_info(request.request_id)
+        self._pending += len(info).to_bytes(4, "big") + info
         self._controller = BitrateController(
-            maximum=geometry.bitrate, minimum=min(self.min_bitrate, geometry.bitrate), now=now,
+            maximum=geometry.bitrate,
+            minimum=min(self.settings.min_bitrate, geometry.bitrate),
+            now=now,
         )
         self._stream_started_at = now
         self._last_progress = now
         self._stats_started_at = now
         logger_mp.info(
-            "[App Stream] H264 stream connected to %s:%d (%s %dx%d).",
-            request.host, request.port, geometry.layout, geometry.width, geometry.height,
+            "[App Stream] H264 stream connected to %s:%d (%s %s %dx%d).",
+            request.host,
+            request.port,
+            geometry.source,
+            geometry.layout,
+            geometry.width,
+            geometry.height,
         )
 
     def _flush(self, now: float) -> None:
@@ -1061,7 +1009,9 @@ class TcpStreamServer:
             np.ascontiguousarray(bgr_frame),
             format="bgr24",
         )
-        return frame.reformat(width=geometry.width, height=geometry.height, format="yuv420p")
+        return frame.reformat(
+            width=geometry.width, height=geometry.height, format="yuv420p"
+        )
 
     def _reset_stream(self) -> None:
         """Close the video socket and encoder and drop unsent bytes."""
@@ -1081,16 +1031,23 @@ class TcpStreamServer:
 
     def _log_stats(self, now: float) -> None:
         """Log bitrate, unsent bytes, skips and encode time every few seconds."""
-        if self._stream_socket is None or now - self._stats_started_at < _STATS_INTERVAL:
+        if (
+            self._stream_socket is None
+            or now - self._stats_started_at < _STATS_INTERVAL
+        ):
             return
         elapsed = now - self._stats_started_at
         encode_ms = sorted(self._stats_encode_ms)
         p95 = encode_ms[int(0.95 * (len(encode_ms) - 1))] if encode_ms else 0.0
         logger_mp.info(
-            "[App Stream] target=%.1fMbps sent=%.1fMbps unsent=%dB encoded=%d skipped=%d encode_p95=%.1fms",
+            "[App Stream] target=%.1fMbps sent=%.1fMbps unsent=%dB "
+            "encoded=%d skipped=%d encode_p95=%.1fms",
             (self._controller.target if self._controller else 0) / 1e6,
             self._stats_bytes * 8 / elapsed / 1e6,
-            len(self._pending), self._stats_encoded, self._stats_skipped, p95,
+            len(self._pending),
+            self._stats_encoded,
+            self._stats_skipped,
+            p95,
         )
         self._stats_started_at = now
         self._stats_bytes = 0
@@ -1106,22 +1063,10 @@ def _intra_picture_type():
     return av.video.frame.PictureType.I
 
 
-def _read_compact_string(payload: bytes, offset: int) -> Tuple[str, int]:
-    """Read a one-byte-length UTF-8 string and return it with the next offset."""
-    if offset >= len(payload):
-        raise ValueError("Camera stream request is missing a string length.")
-    length = payload[offset]
-    offset += 1
-    end = offset + length
-    if end > len(payload):
-        raise ValueError("Camera stream request contains a truncated string.")
-    return payload[offset:end].decode("utf-8"), end
-
-
 def _receive_control_message(
     sock: socket.socket,
     stop_event: threading.Event,
-) -> Optional[Tuple[str, bytes]]:
+) -> tuple[str, bytes] | None:
     """Read one framed App command, or return None if reception ends.
 
     The outer packet length is big-endian; inner command and payload lengths
@@ -1159,13 +1104,13 @@ def _receive_exact(
     sock: socket.socket,
     size: int,
     stop_event: threading.Event,
-) -> Optional[bytes]:
+) -> bytes | None:
     """Read exactly size bytes across timeouts, or return None on EOF or shutdown."""
     data = bytearray()
     while len(data) < size and not stop_event.is_set():
         try:
             chunk = sock.recv(size - len(data))
-        except socket.timeout:
+        except TimeoutError:
             continue
         if not chunk:
             return None
