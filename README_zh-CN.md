@@ -423,15 +423,15 @@ TCP `13579` 上的控制包先是 4 字节大端包长，再是小端长度前�
 
 | 命令 | 版本 | 负载 | 服务端处理 |
 | --- | --- | --- | --- |
-| `OPEN_STREAM` | 3 | JSON：`version: 3`、`request_id`、`stream_name`、`render_mode`（`immersive` 或 `window`）、`source`（`head` 来源或相机话题名，窗口视图必填）、`host`、`port`、`decoders`（`{编码器: {max_width, max_height}}`） | 为请求选定编码画面，新开一条视频连接，第一条消息是 `RTSI` |
+| `OPEN_STREAM` | 3 | JSON：`version: 3`、`request_id`、`stream_name`、`render_mode`（`immersive` 或 `window`）、`source`（`head` 来源或相机话题名；留空即列表中的第一路相机）、`host`、`port`、`decoders`（`{编码器: {max_width, max_height}}`） | 为请求选定编码画面，新开一条视频连接，第一条消息是 `RTSI` |
 | `REQUEST_KEYFRAME` | 3 | JSON：`request_id` | 为对应请求强制一个 IDR 帧，最快每 0.5 秒一次 |
 | `CLOSE_CAMERA` | 3 | 空 | 停止推流 |
 
-服务端忽略来源无法显示的 `OPEN_STREAM`，以及没有头部来源的机器人的沉浸视图：记一条警告，当前推流不变。
+窗口视图的来源为空，或不是服务端提供的相机时（App 从第一条视频流才得知相机列表，重启后某路相机也可能不在了），显示列表中的第一路相机，`RTSI` 消息写明实际显示的相机。没有头部来源的机器人的沉浸视图，以及没有任何相机打开时的请求，服务端忽略：记一条警告，当前推流不变。
 
-- **窗口视图：** 只显示请求的那一路相机，按解码器上限等比缩小、不放大，宽高都向下取 16 的倍数；码率预算为 `bitrate`。相机还没给出自身尺寸时，先用推流文件的 `width` × `height`。
+- **窗口视图：** 只显示请求的那一路相机，按解码器上限等比缩小、不放大，宽高都向下取 16 的倍数；码率预算为 `bitrate`。相机还没给出自身尺寸时，先用推流文件的 `width` × `height`。`head` 来源的区域名为 `head_left` 和 `head_right`：画面比单眼宽时是左右两半，单目头部则两者都是整幅画面，App 因此能从它进入沉浸视图。
 - **沉浸视图：** `stereo` 布局，`head_left`、`head_right` 左右并排。每眼尺寸取解码后的头部单眼、`eye_shape`、解码器 `max_width` 的一半与 `max_height` 三者中最小的，再向下取 16 的倍数；码率预算为 `max_bitrate`。H2 PC1 源图为 2064×1552 时，每眼 1280×960，整帧 2560×960。沉浸帧取自相机的显示缓冲：RTP 相机在自己的线程里把解码帧缩放或校正到单眼尺寸，与 `image_shape` 无关；其他后端提供 `image_shape` 尺寸的 BGR 输出，有标定时先校正。ZMQ、WebRTC 和录制保持 `image_shape`。
-- **`RTSI` 消息：** 每条视频连接的第一条消息，`RTSI` 后接 UTF-8 JSON，含 `version`、`request_id`、`codec`、`width`、`height`、`fps`、`bitrate`、`layout`（`single` 或 `stereo`）、`source`、`cameras`（App 可选的来源，按显示顺序）和 `rects`（`{角色: [x, y, 宽, 高]}`，左上角为原点）；单画面视图以自己的来源名作为唯一的角色，之后是带长度前缀的 H264 包。
+- **`RTSI` 消息：** 每条视频连接的第一条消息，`RTSI` 后接 UTF-8 JSON，含 `version`、`request_id`、`codec`、`width`、`height`、`fps`、`bitrate`、`layout`（`single` 或 `stereo`）、`source`、`cameras`（App 可选的来源，按显示顺序）和 `rects`（`{角色: [x, y, 宽, 高]}`，左上角为原点）；其它来源的单画面视图以自己的来源名作为唯一的角色，之后是带长度前缀的 H264 包。
 - **出帧节奏：** `head` 来源在每一路头部相机都有新采集帧，或第一路新帧到达 10 毫秒后合成一帧；没有新帧时仍每 0.5 秒发一帧，超过 2 秒没有新帧的眼显示占位。其它来源按推流帧率发送，断流时保留最后一帧。
 - **码率控制：** 上一帧还没发完或 socket 不可写时，编码前跳过这一帧。持续跳帧时目标码率乘 0.75，最快每 2 秒一次；连续 4 秒不跳帧后每 2 秒乘 1.1，范围为 [`min_bitrate`, 预算]。只有 5 秒没有任何发送进展才重连。`TCP_NOTSENT_LOWAT` 让内核里最多积压约一帧。
 - **编码器：** libx264，使用 `preset`、`tune`、`threads`。`intra_refresh: true` 时没有周期性 IDR 帧，`gop_length` 是刷新周期。`maxrate` 为预算，VBV 缓冲为预算 × `vbv_seconds`。

@@ -679,7 +679,9 @@ class TeleImageServer:
 
     def _set_display_shapes(self, geometry):
         """Select display shapes for head cameras of an immersive view, else stop them."""
-        eye = geometry.rect("head_left") if geometry is not None else None
+        # A window view of the head names its eyes too, but shows them as captured.
+        stereo = geometry is not None and geometry.layout == LAYOUT_STEREO
+        eye = geometry.rect("head_left") if stereo else None
         for role, topic in self._head_topics_by_role.items():
             camera = self._cameras.get(topic)
             if camera is None:

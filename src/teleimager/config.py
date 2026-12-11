@@ -189,8 +189,6 @@ def _check_app_stream_settings(settings: dict) -> None:
         for role, topic in head_topics.items():
             if not isinstance(topic, str) or not topic:
                 raise ValueError(f"streaming.tcp.head_topics[{role!r}] must be a non-empty camera topic.")
-        if len({role for role in ("head_stereo", "head_mono") if role in head_topics}) > 1:
-            raise ValueError("streaming.tcp.head_topics takes one of head_stereo and head_mono.")
     eye_shape = settings.get("eye_shape")
     if eye_shape is not None:
         if (not isinstance(eye_shape, (list, tuple)) or len(eye_shape) != 2

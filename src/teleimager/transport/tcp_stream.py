@@ -127,7 +127,9 @@ class StreamRequest:
         host: Video destination host; empty selects the control peer.
         port: Video destination TCP port on the App.
         render_mode: ``immersive`` or ``window``.
-        source: Camera to show in window mode; empty for the immersive view.
+        source: Camera to show in window mode; empty, or a camera the server
+            does not offer, shows its first camera. The immersive view
+            ignores it.
         decoders: (codec, max_width, max_height) the App can decode.
     """
 
@@ -152,7 +154,9 @@ class StreamGeometry:
         layout: ``single`` (one camera fills the frame) or ``stereo`` (both
             eyes side by side).
         source: Camera the frame shows.
-        rects: (role, (x, y, width, height)) of each region, top-left origin.
+        rects: (role, (x, y, width, height)) of each region, top-left origin:
+            the two eyes for the head, in both layouts, else the source
+            itself.
         cameras: Camera sources the App can request, in display order.
         bitrate: Bitrate budget in bits per second.
     """
@@ -220,8 +224,6 @@ def parse_stream_request(payload: bytes) -> StreamRequest:
     source = data.get("source", "")
     if not isinstance(source, str):
         raise ValueError("OPEN_STREAM source must be a string.")
-    if render_mode == "window" and not source:
-        raise ValueError("OPEN_STREAM source must name a camera in window mode.")
     host = data.get("host", "")
     if not isinstance(host, str):
         raise ValueError("OPEN_STREAM host must be a string.")
@@ -272,8 +274,10 @@ def select_stream_geometry(
     of the head eye, the configured eye limit and half the App decoder width,
     rounded down to whole 16-pixel blocks. The window view fills the frame with
     the requested camera, scaled down to the App decoder limits with its
-    aspect ratio kept. Both carry the camera list, so the App can offer a
-    switch between them.
+    aspect ratio kept; a head that is wider than one eye names its two halves
+    as the eyes, and a mono head names the whole frame as both, so the App can
+    enter the immersive view from it. Both carry the camera list, so the App
+    can offer a switch between them.
 
     Args:
         request: Parsed App request.
@@ -302,7 +306,19 @@ def select_stream_geometry(
         if shape is None or not shape[0] or not shape[1]:
             shape = settings.window_shape
         height, width = _fit_shape(shape, max_width, max_height)
-        rects = ((request.source, (0, 0, width, height)),)
+        if request.source != HEAD_SOURCE:
+            rects = ((request.source, (0, 0, width, height)),)
+        elif (eye := eye_source_shape()) is not None and shape[1] > eye[1]:
+            half = width // 2
+            rects = (
+                ("head_left", (0, 0, half, height)),
+                ("head_right", (half, 0, half, height)),
+            )
+        else:
+            rects = (
+                ("head_left", (0, 0, width, height)),
+                ("head_right", (0, 0, width, height)),
+            )
         layout, source, bitrate = LAYOUT_SINGLE, request.source, settings.window_bitrate
     return StreamGeometry(
         codec=codec,
@@ -770,12 +786,21 @@ class TcpStreamServer:
             )
             return
         if request.render_mode == "window" and request.source not in self.cameras:
-            logger_mp.warning(
-                "[App Stream] Unknown camera source %r; available: %s.",
-                request.source,
-                list(self.cameras),
-            )
-            return
+            # The App learns the camera list from the first stream, and a camera
+            # can drop out across a restart, so either shows the first camera.
+            if not self.cameras:
+                logger_mp.warning(
+                    "[App Stream] No camera is open; ignoring the request."
+                )
+                return
+            if request.source:
+                logger_mp.warning(
+                    "[App Stream] Unknown camera source %r; showing %r of %s.",
+                    request.source,
+                    self.cameras[0],
+                    list(self.cameras),
+                )
+            request = replace(request, source=self.cameras[0])
         geometry = select_stream_geometry(
             request,
             cameras=self.cameras,
