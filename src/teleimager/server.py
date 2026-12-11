@@ -151,11 +151,11 @@ class TeleImageServer:
     Construction opens active camera backends and the configuration responder.
     start() launches capture and output workers; stop() requests shutdown, and
     wait_until_stopped() waits for that request and performs cleanup. The App
-    offers every camera of the robot and shows the head as both eyes side by
-    side. A head camera whose settings set ``rectify_immersive: true`` and
-    carry a ``calibration`` (see ``teleimager.rectification``) shows the
-    immersive view rectified, eye_fov degrees across; the others show it as
-    captured.
+    offers every camera of the robot, each eye of a stereo head as a camera of
+    its own, and the immersive view shows both eyes. A head camera whose
+    settings set ``rectify_immersive: true`` and carry a ``calibration`` (see
+    ``teleimager.rectification``) shows the immersive view rectified, eye_fov
+    degrees across; the others show it as captured.
     """
 
     def __init__(self, server_config, enable_isaacsim=False):
@@ -446,15 +446,15 @@ class TeleImageServer:
     def _app_stream_pub(self):
         """Compose and send App frames for the active request.
 
-        The head view, whether the window shows the head or the immersive view
-        asks for it, is composed only when every live head camera (one with a
-        capture in the last 0.5 s) has a newer capture, so both eyes always
-        show the same instant. Pairing a new eye with the other's previous
-        capture shows the eyes different moments, which distorts depth in
-        motion and is harder on the viewer than a repeated frame; such a
-        partial frame goes out only when an eye has lagged for 2.5 frame
-        periods, and without new captures a placeholder goes out twice a
-        second. Any other camera is sent at the stream frame rate and keeps its
+        The immersive view, and the window view of a mono head, is composed
+        only when every live head camera (one with a capture in the last 0.5 s)
+        has a newer capture, so both eyes always show the same instant. Pairing
+        a new eye with the other's previous capture shows the eyes different
+        moments, which distorts depth in motion and is harder on the viewer
+        than a repeated frame; such a partial frame goes out only when an eye
+        has lagged for 2.5 frame periods, and without new captures a
+        placeholder goes out twice a second. Any other camera, one eye of a
+        stereo head included, is sent at the stream frame rate and keeps its
         last frame while it stalls. Immersive frames use the head cameras'
         display buffers, window frames their BGR buffers.
         """
@@ -604,18 +604,44 @@ class TeleImageServer:
     def _app_stream_sources(self):
         """Return the camera sources the App can show, in display order.
 
-        Every camera of the robot is one source; the head topics collapse into
-        the single ``head`` source that shows both eyes side by side.
+        Every camera of the robot is one source, except the head: each eye of
+        a stereo head is a source of its own, and the head's sources are
+        listed where its first topic is.
         """
-        head_topics = set(self._head_topics_by_role.values())
+        head_sources = self._head_sources()
+        head_topics = {topic for topic, _ in head_sources.values()}
         sources = []
         for topic in self._server_config["camera"]:
             if self._cameras.get(topic) is None:
                 continue
-            source = HEAD_SOURCE if topic in head_topics else topic
-            if source not in sources:
-                sources.append(source)
+            if topic not in head_topics:
+                sources.append(topic)
+                continue
+            for source in head_sources:
+                if source not in sources:
+                    sources.append(source)
         return tuple(sources)
+
+    def _head_sources(self):
+        """Return each opened head source as (topic, half of its frame or None).
+
+        A binocular stereo topic is ``head_left`` and ``head_right``, its
+        ``"left"`` and ``"right"`` halves; an independent eye topic is the
+        source of its eye, and a mono head is ``head``, each as its whole frame.
+        """
+        cameras = self._server_config["camera"]
+        sources = {}
+        for role, topic in self._head_topics_by_role.items():
+            if self._cameras.get(topic) is None:
+                continue
+            if role in ("head_left", "head_right"):
+                sources[role] = (topic, None)
+            elif role == "head_stereo" and cameras[topic].get("binocular", False):
+                sources["head_left"] = (topic, "left")
+                sources["head_right"] = (topic, "right")
+            else:
+                sources[HEAD_SOURCE] = (topic, None)
+        return sources
 
     def _head_topics(self):
         """Return the opened camera topics that feed head roles."""
@@ -627,38 +653,23 @@ class TeleImageServer:
 
     def _source_shape(self, source):
         """Return the (height, width) of the frame one camera source shows."""
-        if source == HEAD_SOURCE:
-            shapes = []
-            for topic in self._head_topics():
-                shape = self._cameras[topic].get_source_shape()
-                if shape is None:
-                    return None
-                shapes.append(shape)
-            if not shapes:
-                return None
-            if len(shapes) == 1:
-                return shapes[0]
-            return (
-                max(shape[0] for shape in shapes),
-                sum(shape[1] for shape in shapes),
-            )
-        camera = self._cameras.get(source)
-        return camera.get_source_shape() if camera is not None else None
+        # Any source but the head's is a topic shown whole.
+        topic, half = self._head_sources().get(source, (source, None))
+        camera = self._cameras.get(topic)
+        shape = camera.get_source_shape() if camera is not None else None
+        if shape is None or half is None:
+            return shape
+        return (shape[0], shape[1] // 2)
 
     def _source_frame(self, source):
         """Return the BGR frame one camera source shows, or None."""
-        if source == HEAD_SOURCE:
-            frames = []
-            for topic in self._head_topics():
-                frame = self._cameras[topic].get_bgr_frame()
-                if frame is None:
-                    return None
-                frames.append(frame)
-            if not frames:
-                return None
-            return frames[0] if len(frames) == 1 else np.hstack(frames)
-        camera = self._cameras.get(source)
-        return camera.get_bgr_frame() if camera is not None else None
+        topic, half = self._head_sources().get(source, (source, None))
+        camera = self._cameras.get(topic)
+        frame = camera.get_bgr_frame() if camera is not None else None
+        if frame is None or half is None:
+            return frame
+        left, right = np.hsplit(frame, 2)
+        return left if half == "left" else right
 
     def _eye_source_shape(self):
         """Return the (height, width) of one head eye as captured, or None."""
@@ -679,7 +690,8 @@ class TeleImageServer:
 
     def _set_display_shapes(self, geometry):
         """Select display shapes for head cameras of an immersive view, else stop them."""
-        # A window view of the head names its eyes too, but shows them as captured.
+        # A window view of one eye names its rect head_left or head_right too,
+        # but shows the eye as captured; only the immersive view sizes the eyes.
         stereo = geometry is not None and geometry.layout == LAYOUT_STEREO
         eye = geometry.rect("head_left") if stereo else None
         for role, topic in self._head_topics_by_role.items():

@@ -402,18 +402,18 @@ sudo $(which teleimager-server) --cf --uvc
 
 ## RoboTree 定制功能
 
-版本 `2.1.0+robotree.5`，公版基线为 TeleImager 2.1.0，源码提交 `19fdf9329a82c13860da0a7dbfe3ce749f940456`。未采用其中的：双 RGB RealSense 相机（`sensors_config_mode`、RealSense 双目、`all_config_modes` 相机搜索报告）、移除 IsaacSim，以及自动创建默认服务端配置。
+版本 `2.1.0+robotree.6`，公版基线为 TeleImager 2.1.0，源码提交 `19fdf9329a82c13860da0a7dbfe3ce749f940456`。未采用其中的：双 RGB RealSense 相机（`sensors_config_mode`、RealSense 双目、`all_config_modes` 相机搜索报告）、移除 IsaacSim，以及自动创建默认服务端配置。
 
 - `camera.<topic>.driver_type: rtp` 每个实例接收一条 RTP/JPEG 或 RTP/H264 流，用 `rtp_port` 选择端口并按 `source_host` 过滤。左右眼独立发布、独立恢复，不配对、不拼接；过期帧停止输出。
-- 顶层 `app_stream`（即推流文件的 `tcp` 段）为 RoboTree App 提供 H264/TCP 直连。机器人的每路相机都是一个可选来源；头部相机合成一个 `head` 来源，左右眼并排显示，窗口视图选其它来源时只显示那一路相机。控制端口默认 `13579`，图像连接使用 App 请求的地址和端口，见下文“App 推流协议”。
+- 顶层 `app_stream`（即推流文件的 `tcp` 段）为 RoboTree App 提供 H264/TCP 直连。机器人的每路相机都是一个可选来源：双目头部的每只眼各是一个来源，即 `head_left` 和 `head_right`，单目头部是 `head` 来源。窗口视图只显示所选的那一路，沉浸视图左右眼并排。控制端口默认 `13579`，图像连接使用 App 请求的地址和端口，见下文“App 推流协议”。
 - App 推流读取自己的 BGR 和显示缓冲；WebRTC 另有一个视频帧缓冲，只在浏览器连接时写入。窗口视图在相机断流时保留最后一帧，首帧到达前显示占位；沉浸视图对缺失或过期的眼显示占位。`teleimager.client.TeleImageClient` 与公版客户端一致。
 - 一路相机打不开、5 秒内没有首帧或运行中出错，只停这一路并记一条错误日志，其余相机照常输出，服务不退出；公版服务端遇到相机错误会整体停止。ZMQ（彩色和深度）和 WebRTC 在新帧到达时发布，停掉的相机什么都不发，客户端看到的是“没有帧”而不是冻结的画面；每个输出每次断流只警告一次。`GET_DATA` 仍返回完整配置。
 - RealSense 深度：采集配置 `enable_depth_zmq: true` 的话题在其 `zmq.depth_ports` 端口发布与彩色图对齐的深度图；采集深度却没有该端口属于配置错误，`zmq.enabled: false` 同时关闭彩色和深度。`DepthPacket.decode()` 把收到的 zstd 数据保存在 `compressed`（本地构造的包为 `None`），录制端可直接存盘，无需再次压缩。
 - 相机发现不再从设备取流，默认模式下不出流的相机不会卡住启动。UVC 发现（`driver_type: uvc` 和 `--cf --uvc`）用 `VIDIOC_ENUM_FMT` 读取每个节点的采集格式，列出 MJPG、YUYV、NV12、H264 等格式时视为彩色相机，红外、深度和元数据节点会被跳过。V4L2 发现保留 `v4l2-ctl` 输出中声明采集并列出格式的节点，不读取数据包。`UVCCamera._list_mjpeg_modes()` 用同样方式（`VIDIOC_ENUM_FRAMESIZES`、`VIDIOC_ENUM_FRAMEINTERVALS`）列出节点的 MJPEG 尺寸和整数帧率。`teleimager.camera_finder.find_usb_cameras()` 不取流，以 `UsbCamera` 记录返回本机 USB 相机：UVC 按 USB 接口每个一台、按 USB 口排序，带 `driver_type`、`name`、`serial_number`、`physical_path`、`video_path` 和本后端能打开的 `mjpeg_modes`；装有 `pyrealsense2` 时再列出 SDK 看到的 RealSense 及其型号。`read_brightness()` 经视频节点测量 UVC 相机画面亮度。RoboTree 的硬件信息向导使用这两个函数。
 - 启动时（以及 `--cf` 扫描前）只在有 UVC 相机没绑定驱动时才重载 UVC 驱动；没关闭 libuvc 就退出的进程会留下这种相机。公版每次都重载。没有 root 也没有 `sudo` 时（例如在容器里）跳过重载，并提示到宿主机上绑定相机；只有看得到 `/lib/modules/<内核>` 且其中没有 `uvcvideo` 模块时，才报告缺驱动。
-- App 推流 `head` 来源的头部相机，采集配置设 `rectify_immersive: true` 并带 `calibration`（这台机器人的 `views` 和 `T_right_from_left`，由 RoboTree 从机器人标定文件写入，见 `teleimager.rectification`）时，沉浸视图经过校正：去畸变，两眼转到共同基线上使各行对齐，每眼是主点居中、水平视场 `eye_fov` 度的针孔视图。头部角色决定取哪只眼：`head_left` 取左眼，`head_right` 取右眼，`binocular` 的 `head_stereo` 取左右两半，`head_mono` 取单目。重映射表按帧尺寸和显示尺寸只建一次，取代缩放到单眼尺寸那一步；ZMQ、WebRTC 和录制仍是原图。源本身已经输出校正后图像的相机不写 `rectify_immersive`：这类相机带标定时日志写 `rectify_immersive is off`，要校正却没有标定的相机日志写 `has no calibration`，两者画面都不变。
+- 头部相机的采集配置设 `rectify_immersive: true` 并带 `calibration`（这台机器人的 `views` 和 `T_right_from_left`，由 RoboTree 从机器人标定文件写入，见 `teleimager.rectification`）时，沉浸视图经过校正：去畸变，两眼转到共同基线上使各行对齐，每眼是主点居中、水平视场 `eye_fov` 度的针孔视图。头部角色决定取哪只眼：`head_left` 取左眼，`head_right` 取右眼，`binocular` 的 `head_stereo` 取左右两半，`head_mono` 取单目。重映射表按帧尺寸和显示尺寸只建一次，取代缩放到单眼尺寸那一步；ZMQ、WebRTC 和录制仍是原图。源本身已经输出校正后图像的相机不写 `rectify_immersive`：这类相机带标定时日志写 `rectify_immersive is off`，要校正却没有标定的相机日志写 `has no calibration`，两者画面都不变。
 
-`app_stream.head_topics` 用 `head_mono`、`head_stereo`、`head_left`、`head_right` 角色映射话题，这四个角色合起来只选一种头部来源：单目头部、采集配置声明 `binocular: true` 时拆分的拼接双目，或独立双眼。`head` 来源左右眼并排显示，单目头部的同一只眼显示两次。机器人服务端配置里的其它每路相机都按话题名作为独立来源提供，新增传感器无需在这里登记。所有声明话题使用独立的 ZMQ 和 WebRTC 端口；深度端口也不与任何彩色端口重复。所有组合共用 `streaming_config.yaml`。
+`app_stream.head_topics` 用 `head_mono`、`head_stereo`、`head_left`、`head_right` 角色映射话题，这四个角色合起来只选一种头部来源：单目头部、采集配置声明 `binocular: true` 时拆分的拼接双目，或独立双眼。双目头部作为 `head_left`、`head_right` 两个来源提供，各显示一只眼：拼接双目画面的左右两半，或独立双眼的各自话题。单目头部是 `head` 来源，沉浸视图里同一只眼显示两次。机器人服务端配置里的其它每路相机都按话题名作为独立来源提供，新增传感器无需在这里登记。所有声明话题使用独立的 ZMQ 和 WebRTC 端口；深度端口也不与任何彩色端口重复。所有组合共用 `streaming_config.yaml`。
 
 统一输出参数及字段说明见 [streaming_config.yaml](streaming_config.yaml)。每份 RoboTree 实验在 `robot.drivers.teleimager.camera_streams[].camera_config` 中内联保存相机输入参数，不含发布设置；目录和流名不推导采集参数。实验通过 `streaming_config` 显式选择统一的 `streaming_config.yaml`。文件包含同级的 `zmq`、`tcp`、`webrtc` 区块，各自配置 `enabled`、`codec` 和输出参数；`zmq.ports` 设置 `enable_color_zmq` 与 `color_zmq_port`，`zmq.depth_ports` 设置 `depth_zmq_port`。Runtime 只将 ZMQ 设置用于连接校验与指纹；Docker 应用全部输出，预览参数变化不改变 Runtime 身份。统一启动参数为 `--streaming-config`，临时覆盖变量为 `TELEIMAGER_STREAMING_CONFIG`。TCP 的画面尺寸、FPS、码率与编码选项以推流文件为准，App 提供接收端点。`width`、`height` 是请求的相机还没给出自身尺寸时用的窗口尺寸，之后的画面几何来自 `RTSI` 消息。`python -B docker/onboard/service.py print-config` 导出最终静态配置，不打开设备。
 
@@ -423,21 +423,21 @@ TCP `13579` 上的控制包先是 4 字节大端包长，再是小端长度前�
 
 | 命令 | 版本 | 负载 | 服务端处理 |
 | --- | --- | --- | --- |
-| `OPEN_STREAM` | 3 | JSON：`version: 3`、`request_id`、`stream_name`、`render_mode`（`immersive` 或 `window`）、`source`（`head` 来源或相机话题名；留空即列表中的第一路相机）、`host`、`port`、`decoders`（`{编码器: {max_width, max_height}}`） | 为请求选定编码画面，新开一条视频连接，第一条消息是 `RTSI` |
-| `REQUEST_KEYFRAME` | 3 | JSON：`request_id` | 为对应请求强制一个 IDR 帧，最快每 0.5 秒一次 |
-| `CLOSE_CAMERA` | 3 | 空 | 停止推流 |
+| `OPEN_STREAM` | 4 | JSON：`version: 4`、`request_id`、`stream_name`、`render_mode`（`immersive` 或 `window`）、`source`（双目头部的一只眼 `head_left` 或 `head_right`，单目头部 `head`，或相机话题名；留空即列表中的第一路相机）、`host`、`port`、`decoders`（`{编码器: {max_width, max_height}}`） | 为请求选定编码画面，新开一条视频连接，第一条消息是 `RTSI` |
+| `REQUEST_KEYFRAME` | 4 | JSON：`request_id` | 为对应请求强制一个 IDR 帧，最快每 0.5 秒一次 |
+| `CLOSE_CAMERA` | 4 | 空 | 停止推流 |
 
 窗口视图的来源为空，或不是服务端提供的相机时（App 从第一条视频流才得知相机列表，重启后某路相机也可能不在了），显示列表中的第一路相机，`RTSI` 消息写明实际显示的相机。没有头部来源的机器人的沉浸视图，以及没有任何相机打开时的请求，服务端忽略：记一条警告，当前推流不变。
 
-- **窗口视图：** 只显示请求的那一路相机，按解码器上限等比缩小、不放大，宽高都向下取 16 的倍数；码率预算为 `bitrate`。相机还没给出自身尺寸时，先用推流文件的 `width` × `height`。`head` 来源的区域名为 `head_left` 和 `head_right`：画面比单眼宽时是左右两半，单目头部则两者都是整幅画面，App 因此能从它进入沉浸视图。
+- **窗口视图：** 只显示请求的那一路相机，按解码器上限等比缩小、不放大，宽高都向下取 16 的倍数；码率预算为 `bitrate`。相机还没给出自身尺寸时，先用推流文件的 `width` × `height`。窗口视图不标出左右眼区域，App 要看双眼时请求沉浸视图。
 - **沉浸视图：** `stereo` 布局，`head_left`、`head_right` 左右并排。每眼尺寸取解码后的头部单眼、`eye_shape`、解码器 `max_width` 的一半与 `max_height` 三者中最小的，再向下取 16 的倍数；码率预算为 `max_bitrate`。H2 PC1 源图为 2064×1552 时，每眼 1280×960，整帧 2560×960。沉浸帧取自相机的显示缓冲：RTP 相机在自己的线程里把解码帧缩放或校正到单眼尺寸，与 `image_shape` 无关；其他后端提供 `image_shape` 尺寸的 BGR 输出，有标定时先校正。ZMQ、WebRTC 和录制保持 `image_shape`。
-- **`RTSI` 消息：** 每条视频连接的第一条消息，`RTSI` 后接 UTF-8 JSON，含 `version`、`request_id`、`codec`、`width`、`height`、`fps`、`bitrate`、`layout`（`single` 或 `stereo`）、`source`、`cameras`（App 可选的来源，按显示顺序）和 `rects`（`{角色: [x, y, 宽, 高]}`，左上角为原点）；其它来源的单画面视图以自己的来源名作为唯一的角色，之后是带长度前缀的 H264 包。
-- **出帧节奏：** `head` 来源在每一路头部相机都有新采集帧，或第一路新帧到达 10 毫秒后合成一帧；没有新帧时仍每 0.5 秒发一帧，超过 2 秒没有新帧的眼显示占位。其它来源按推流帧率发送，断流时保留最后一帧。
+- **`RTSI` 消息：** 每条视频连接的第一条消息，`RTSI` 后接 UTF-8 JSON，含 `version`、`request_id`、`codec`、`width`、`height`、`fps`、`bitrate`、`layout`（`single` 或 `stereo`）、`source`、`cameras`（App 可选的来源，按显示顺序）和 `rects`（`{角色: [x, y, 宽, 高]}`，左上角为原点）；窗口视图以自己的来源名作为唯一的角色，之后是带长度前缀的 H264 包。
+- **出帧节奏：** 沉浸视图和单目 `head` 窗口在每一路头部相机都有新采集帧，或第一路新帧到达 10 毫秒后合成一帧；没有新帧时仍每 0.5 秒发一帧，超过 2 秒没有新帧的眼显示占位。其它来源（包括双目头部的单眼）按推流帧率发送，断流时保留最后一帧。
 - **码率控制：** 上一帧还没发完或 socket 不可写时，编码前跳过这一帧。持续跳帧时目标码率乘 0.75，最快每 2 秒一次；连续 4 秒不跳帧后每 2 秒乘 1.1，范围为 [`min_bitrate`, 预算]。只有 5 秒没有任何发送进展才重连。`TCP_NOTSENT_LOWAT` 让内核里最多积压约一帧。
 - **编码器：** libx264，使用 `preset`、`tune`、`threads`。`intra_refresh: true` 时没有周期性 IDR 帧，`gop_length` 是刷新周期。`maxrate` 为预算，VBV 缓冲为预算 × `vbv_seconds`。
 - **统计日志：** 每 5 秒一行 `[App Stream] target=…Mbps sent=…Mbps unsent=…B encoded=… skipped=… encode_p95=…ms`；收到请求时记 `Requested immersive stream #N: stereo 2560x960@30fps up to 20.0 Mbps to <host>:<port>.`，视频连上时记 `H264 stream connected to <host>:<port> (stereo 2560x960).`
 
-`tcp` 段的 v2 字段都是可选的，填写时会校验：
+`tcp` 段的下列字段都是可选的，填写时会校验：
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -449,7 +449,7 @@ TCP `13579` 上的控制包先是 4 字节大端包长，再是小端长度前�
 | `intra_refresh` | `true` | 用 intra refresh 代替周期性 IDR 帧 |
 | `codecs` | `[h264]` | 按优先级提供给 App 的编码器，目前只有 `h264` |
 
-`streaming_config.yaml` 现在设为 `preset: superfast`（原 `ultrafast`）、`threads: 4`（原 1）、`gop_length: 60`（原 30）；`bitrate` 只用于四宫格。`teleimager-server` 默认绑定 0–2 号 CPU 核，加 `--no-affinity` 关闭。
+`streaming_config.yaml` 现在设为 `preset: superfast`（原 `ultrafast`）、`threads: 4`（原 1）、`gop_length: 60`（原 30）；`bitrate` 是窗口视图的码率预算。`teleimager-server` 默认绑定 0–2 号 CPU 核，加 `--no-affinity` 关闭。
 
 定制 RTP/App 路径需要 OpenCV（可安装已有的 `[viewer]` extra）。RTP/JPEG 还需 `gst-launch-1.0` 及 `rtpjitterbuffer`、`rtpjpegdepay`、`jpegparse` 插件，不使用通用 GStreamer 后端的 Python GI binding。
 
@@ -467,7 +467,7 @@ TCP `13579` 上的控制包先是 4 字节大端包长，再是小端长度前�
 | `transport/zmq_subscriber.py` | ZMQ 订阅、FPS 统计、JPEG 解码和深度包 |
 | `transport/zmq_request.py` | 配置请求、响应和客户端缓存 |
 | `transport/webrtc.py` | WebRTC 发布、编码设置及浏览器页面 |
-| `transport/tcp_stream.py` | Robotree App TCP 控制、协议 v2 画面几何、H264 推流与码率控制及预览布局 |
+| `transport/tcp_stream.py` | Robotree App TCP 控制、协议 v4 画面几何、H264 推流与码率控制 |
 | `frame.py` | 共享图像数据、深度包与最新帧缓冲 |
 | `host.py` | 驱动重载、权限设置、开机服务和 CPU 亲和性 |
 

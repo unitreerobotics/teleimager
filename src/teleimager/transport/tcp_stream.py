@@ -50,16 +50,21 @@ DEFAULT_THREADS = 4
 SUPPORTED_CODECS = ("h264",)
 RENDER_MODES = ("immersive", "window")
 
-# Protocol version three: the App sends OPEN_STREAM with JSON naming the camera
+# Protocol version four: the App sends OPEN_STREAM with JSON naming the camera
 # to show, and every video connection starts with a stream-info message that
-# lists the cameras the App can switch between.
+# lists the cameras the App can switch between. Each eye of a stereo head is a
+# camera of its own.
+# A mono head's camera, and the immersive view of any head.
 HEAD_SOURCE = "head"
+# The two eyes of a stereo head, whether halves of one binocular frame or
+# independent eye cameras.
+HEAD_EYE_SOURCES = ("head_left", "head_right")
 LAYOUT_SINGLE = "single"
 LAYOUT_STEREO = "stereo"
 OPEN_STREAM = "OPEN_STREAM"
 REQUEST_KEYFRAME = "REQUEST_KEYFRAME"
 STREAM_INFO_MAGIC = b"RTSI"
-STREAM_PROTOCOL_VERSION = 3
+STREAM_PROTOCOL_VERSION = 4
 
 _MAX_COMMAND_BYTES = 64
 _MAX_PAYLOAD_BYTES = 64 * 1024
@@ -155,8 +160,8 @@ class StreamGeometry:
             eyes side by side).
         source: Camera the frame shows.
         rects: (role, (x, y, width, height)) of each region, top-left origin:
-            the two eyes for the head, in both layouts, else the source
-            itself.
+            ``head_left`` and ``head_right`` in the stereo layout, else the
+            source itself.
         cameras: Camera sources the App can request, in display order.
         bitrate: Bitrate budget in bits per second.
     """
@@ -273,11 +278,9 @@ def select_stream_geometry(
     The immersive view places both eyes side by side; each eye is the smallest
     of the head eye, the configured eye limit and half the App decoder width,
     rounded down to whole 16-pixel blocks. The window view fills the frame with
-    the requested camera, scaled down to the App decoder limits with its
-    aspect ratio kept; a head that is wider than one eye names its two halves
-    as the eyes, and a mono head names the whole frame as both, so the App can
-    enter the immersive view from it. Both carry the camera list, so the App
-    can offer a switch between them.
+    the requested camera, one eye of a stereo head included, scaled down to the
+    App decoder limits with its aspect ratio kept. Both carry the camera list,
+    so the App can offer a switch between them.
 
     Args:
         request: Parsed App request.
@@ -306,19 +309,7 @@ def select_stream_geometry(
         if shape is None or not shape[0] or not shape[1]:
             shape = settings.window_shape
         height, width = _fit_shape(shape, max_width, max_height)
-        if request.source != HEAD_SOURCE:
-            rects = ((request.source, (0, 0, width, height)),)
-        elif (eye := eye_source_shape()) is not None and shape[1] > eye[1]:
-            half = width // 2
-            rects = (
-                ("head_left", (0, 0, half, height)),
-                ("head_right", (half, 0, half, height)),
-            )
-        else:
-            rects = (
-                ("head_left", (0, 0, width, height)),
-                ("head_right", (0, 0, width, height)),
-            )
+        rects = ((request.source, (0, 0, width, height)),)
         layout, source, bitrate = LAYOUT_SINGLE, request.source, settings.window_bitrate
     return StreamGeometry(
         codec=codec,
@@ -475,9 +466,10 @@ class TcpStreamServer:
 
     The control thread only records requests. Each OPEN_STREAM names a camera
     source and a render mode; the server answers with a window geometry for
-    that camera or, for the immersive view, both head eyes side by side. Every
-    video connection starts with an RTSI message that announces the encoded
-    frame and lists the cameras the App can switch between.
+    that camera, each eye of a stereo head being a camera of its own, or, for
+    the immersive view, both head eyes side by side. Every video connection
+    starts with an RTSI message that announces the encoded frame and lists the
+    cameras the App can switch between.
 
     One stream thread, the caller of pump() and send_frame(), owns the encoder
     and the non-blocking video socket; it never holds the lock while it
@@ -506,7 +498,8 @@ class TcpStreamServer:
             stream_name: Camera name accepted in App requests.
             video_config: Optional App stream settings (the ``tcp`` section).
             cameras: Camera sources the App can show, in display order;
-                ``head`` stands for the head view of both eyes.
+                ``head`` is a mono head, ``head_left`` and ``head_right`` the
+                eyes of a stereo head.
             source_shape: Callable returning the (height, width) of the frame a
                 camera source shows, or None while unknown.
             eye_source_shape: Callable returning the (height, width) of one
@@ -779,7 +772,9 @@ class TcpStreamServer:
             return
         if not request.host:
             request = replace(request, host=peer_host)
-        if request.render_mode == "immersive" and HEAD_SOURCE not in self.cameras:
+        if request.render_mode == "immersive" and not any(
+            source in self.cameras for source in (HEAD_SOURCE, *HEAD_EYE_SOURCES)
+        ):
             logger_mp.warning(
                 "[App Stream] This robot has no head camera; "
                 "ignoring the immersive view."

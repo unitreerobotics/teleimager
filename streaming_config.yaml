@@ -35,14 +35,14 @@ zmq:
 # =====================================================
 # TCP streaming. One H264 stream carries the App's camera view.
 # The App supplies the video receiver IP and port in its control request.
-# OPEN_STREAM names one source: "head" for the head, any other value for that
-# camera topic; an empty or unknown source shows the first camera. The App
-# offers every camera of the robot and shows the head as both eyes side by
-# side; the immersive view always gets those two eyes, independent of the
-# recording image_shape, and a window showing any other source gets that
-# camera alone. Each video connection starts with an RTSI message that tells
-# the App the frame size, the source and the camera list, so nothing is
-# hard-coded.
+# OPEN_STREAM names one source: a camera topic, "head_left" or "head_right"
+# for one eye of a stereo head, or "head" for a mono head; an empty or unknown
+# source shows the first camera. The App offers every camera of the robot, each
+# eye of a stereo head as a camera of its own; the immersive view always gets
+# both eyes side by side, independent of the recording image_shape, and a
+# window always gets one camera alone. Each video connection starts with an
+# RTSI message that tells the App the frame size, the source and the camera
+# list, so nothing is hard-coded.
 # =====================================================
 tcp:
   enabled: true                # Set to true to enable the App control listener
@@ -54,10 +54,11 @@ tcp:
   stream_name: robotree        # Stream identifier requested by the App
 
   # ---- head topics ----
-  # The head cameras, as the App's "head" source: the two eyes side by side.
+  # The head cameras: the App's "head_left" and "head_right" for a stereo head,
+  # or "head" for a mono head, and the eyes of the immersive view.
   # Capture one head source: mono, side-by-side stereo, or independent eyes.
   # The capture parameter binocular remains the authority for splitting frames.
-  # A mono head shows its one eye twice; independent eyes are read directly.
+  # The immersive view shows a mono head twice and reads independent eyes directly.
   head_topics:
     head_stereo: head_stereo_camera    # Side-by-side stereo head topic
     head_mono: head_mono_camera        # Mono head topic
