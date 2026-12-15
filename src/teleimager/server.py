@@ -64,6 +64,9 @@ CERT_PEM_PATH = webrtc.CERT_PEM_PATH
 KEY_PEM_PATH = webrtc.KEY_PEM_PATH
 # Publishers wait this long for a new frame before warning once about a stall.
 PUBLISH_TIMEOUT = 0.5  # s
+# Longest wait for the first decoded frame of the cameras a new App view
+# starts decoding; a capture at 15 fps or faster arrives well within it.
+FIRST_DECODE_TIMEOUT = 0.2  # s
 # Camera keys renamed in TeleImager 2.1.0, as (old, new).
 RENAMED_CAMERA_KEYS = (
     ("type", "driver_type"),
@@ -277,14 +280,11 @@ class TeleImageServer:
                     )
 
             for camera_topic in self._app_stream_topics:
-                camera = self._cameras.get(camera_topic)
-                if camera is None:
+                if self._cameras.get(camera_topic) is None:
                     logger_mp.warning(
                         "[App Stream] %s unavailable; the App leaves it out.",
                         camera_topic,
                     )
-                    continue
-                camera.enable_bgr_output()
             for camera_topic, rectifier in self._rectifiers.items():
                 if self._cameras.get(camera_topic) is not None:
                     self._cameras[camera_topic].set_rectifier(rectifier)
@@ -456,12 +456,15 @@ class TeleImageServer:
         placeholder goes out twice a second. Any other camera, one eye of a
         stereo head included, is sent at the stream frame rate and keeps its
         last frame while it stalls. Immersive frames use the head cameras'
-        display buffers, window frames their BGR buffers.
+        display buffers, window frames their BGR buffers. BGR decoding follows
+        the request: only the cameras it shows decode, none while no request
+        is active.
         """
         from .transport.tcp_stream import compose_stream_frame
 
         stream = self._app_stream
         active_generation = None
+        decode_topics = set()
         last_head_times = {}
         first_new_at = None
         last_frame = None
@@ -475,12 +478,17 @@ class TeleImageServer:
             if request is None or geometry is None:
                 if active_generation is not None:
                     self._set_display_shapes(None)
+                    self._set_app_stream_decode(decode_topics, set())
+                    decode_topics = set()
                     active_generation = None
                 self._stop_event.wait(0.05)
                 continue
             if generation != active_generation:
                 active_generation = generation
                 self._set_display_shapes(geometry)
+                wanted_topics = self._app_stream_decode_topics(geometry)
+                self._set_app_stream_decode(decode_topics, wanted_topics)
+                decode_topics = wanted_topics
                 last_head_times = {}
                 first_new_at = None
                 last_frame = None
@@ -551,6 +559,38 @@ class TeleImageServer:
             except Exception as exc:
                 logger_mp.warning("[App Stream] Failed to publish frame: %s", exc)
                 self._stop_event.wait(0.1)
+
+    def _app_stream_decode_topics(self, geometry):
+        """Return the topics an App view decodes BGR for.
+
+        A window decodes the camera it shows, a stereo view every head topic.
+        """
+        if geometry.layout == LAYOUT_STEREO:
+            return set(self._head_topics())
+        topic, _ = self._head_sources().get(geometry.source, (geometry.source, None))
+        return {topic}
+
+    def _set_app_stream_decode(self, current_topics, wanted_topics):
+        """Decode BGR for the wanted topics, stop it for the others, and wait for the new ones' first frames.
+
+        Only the difference is touched, so a camera keeps decoding from one
+        view to the next. A camera that starts decoding has no frame until
+        its next capture; waiting for it keeps a new view from opening on a
+        placeholder.
+        """
+        for topic in current_topics - wanted_topics:
+            camera = self._cameras.get(topic)
+            if camera is not None:
+                camera.disable_bgr_output()
+        started = []
+        for topic in wanted_topics - current_topics:
+            camera = self._cameras.get(topic)
+            if camera is not None:
+                camera.enable_bgr_output()
+                started.append(camera)
+        deadline = time.monotonic() + FIRST_DECODE_TIMEOUT
+        for camera in started:
+            camera.wait_bgr_frame(timeout=max(0.0, deadline - time.monotonic()))
 
     def _build_rectifiers(self):
         """Return the ``Rectifier`` of each head topic that rectifies, logging why the others do not.

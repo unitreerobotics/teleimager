@@ -244,10 +244,21 @@ class BaseCamera:
         return self._webrtc_buffer.read()
 
     def enable_bgr_output(self):
-        """Enable the BGR output buffer that the App stream reads."""
-        if self._bgr_buffer is None:
-            self._bgr_buffer = TripleRingBuffer()
+        """Start decoding into a fresh BGR output buffer that the App stream reads.
+
+        The buffer is new on every start, so a frame decoded before the last
+        stop never shows when the App returns to this camera.
+        """
+        self._bgr_buffer = TripleRingBuffer()
         self._enable_bgr_output = True
+
+    def disable_bgr_output(self):
+        """Stop decoding into the BGR output buffer."""
+        self._enable_bgr_output = False
+
+    def wait_bgr_frame(self, timeout):
+        """Wait up to timeout seconds for the first BGR frame decoded since decoding started."""
+        self._bgr_buffer.wait_new(0, timeout=timeout)
 
     def get_bgr_frame(self):
         """Return the latest BGR array, or None if disabled or unavailable."""
