@@ -114,6 +114,14 @@ class TripleRingBuffer:
             self.read_index = self.latest_index
         return self.buffer[self.read_index]
 
+    def wait_and_read(self, last_seq, timeout=None):
+        """Return a sequence and its matching frame, or (last_seq, None) on timeout."""
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._seq != last_seq, timeout):
+                return last_seq, None
+            self.read_index = self.latest_index
+            return self._seq, self.buffer[self.read_index]
+
     def wait_new(self, last_seq, timeout=None):
         """Block until a newer frame is written; returns the sequence (unchanged on timeout)."""
         with self._cond:
