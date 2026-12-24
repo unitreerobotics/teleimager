@@ -25,6 +25,7 @@ import threading
 import sys
 import platform
 import struct
+import tempfile
 from typing import Any, Callable, Dict, Optional, Tuple
 import zmq
 import numpy as np
@@ -765,6 +766,16 @@ class ZMQ_Requester:
         self._poller.register(self._socket, zmq.POLLIN)
 
     @staticmethod
+    def _save_local_config(camera_config):
+        """Replace the last good cache only after writing the complete response."""
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CONFIG_DIR) as staging:
+            path = Path(staging) / "teleimager_client.yaml"
+            with path.open("w") as f:
+                yaml.safe_dump(camera_config, f, sort_keys=False, allow_unicode=True)
+            path.replace(CLIENT_CONFIG_PATH)
+
+    @staticmethod
     def _load_local_config():
         """Load the camera table from the local cache of the last scanned server config."""
         camera_config = None
@@ -798,11 +809,17 @@ class ZMQ_Requester:
                 camera_config = self._socket.recv_json()
                 if camera_config is not None:
                     logger_mp.info(f"[Teleimager] Received camera config from server {self._host}:{self._port}")
-                    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                    with open(CLIENT_CONFIG_PATH, "w") as f:
-                        yaml.safe_dump(camera_config, f, sort_keys=False, allow_unicode=True)
-                    logger_mp.info(f"[Teleimager] Saved camera config to local {CLIENT_CONFIG_PATH}")
-                    return camera_config["camera"], True
+                    cameras = camera_config["camera"]
+                    if not isinstance(cameras, dict) or not all(isinstance(c, dict) for c in cameras.values()):
+                        raise ValueError("Invalid camera table")
+
+                    # A failed cache update must not discard a live response.
+                    try:
+                        self._save_local_config(camera_config)
+                        logger_mp.info(f"[Teleimager] Saved camera config to local {CLIENT_CONFIG_PATH}")
+                    except (OSError, UnicodeError, yaml.YAMLError) as e:
+                        logger_mp.warning(f"[Teleimager] Failed to cache camera config: {e}")
+                    return cameras, True
             else:
                 logger_mp.warning(f"[Teleimager] Request to {self._host}:{self._port} timed out or no response.")
         except Exception as e:
