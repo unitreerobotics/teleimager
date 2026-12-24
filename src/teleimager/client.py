@@ -606,11 +606,11 @@ class ZMQ_SubscriberManager:
     _instance: Optional["ZMQ_SubscriberManager"] = None
     _subscriber_threads: Dict[Tuple[str, int], ZMQ_SubscriberThread] = {}
     _lock = threading.Lock()
-    _ref_count = 0
     _running = True
 
     def __init__(self):
         self._context = zmq.Context()
+        self._ref_count = 0
         self._running = True
 
     def _create_subscriber_thread(self, host: str, port: int, request_bgr: bool = False, transform=None) -> ZMQ_SubscriberThread:
@@ -643,7 +643,7 @@ class ZMQ_SubscriberManager:
         with cls._lock:
             if cls._instance is None:
                 cls._instance = cls()
-            cls._ref_count += 1
+            cls._instance._ref_count += 1
             return cls._instance
 
     def subscribe(self, host: str, port: int, request_bgr: bool = False, transform=None) -> TeleImage:
@@ -666,6 +666,8 @@ class ZMQ_SubscriberManager:
     def close(self) -> None:
         """Close all subscribers."""
         with self._lock:
+            if not self._running:
+                return
             if self._ref_count > 1:
                 self._ref_count -= 1
                 return
