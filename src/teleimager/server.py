@@ -1290,11 +1290,8 @@ class BaseCamera:
         """Wait for the next new ZMQ frame; None if none arrives within timeout."""
         if not self._enable_color_zmq or self._color_zmq_buffer is None:
             return None
-        seq = self._color_zmq_buffer.wait_new(self._color_zmq_seq, timeout=timeout)
-        if seq == self._color_zmq_seq:
-            return None
-        self._color_zmq_seq = seq
-        return self._color_zmq_buffer.read()
+        self._color_zmq_seq, item = self._color_zmq_buffer.wait_and_read(self._color_zmq_seq, timeout=timeout)
+        return item
 
     # Depth related methods
     def enable_depth_zmq(self):
@@ -1307,11 +1304,7 @@ class BaseCamera:
         """Wait for the next depth frame; returns header + zstd payload bytes, or None."""
         if self._depth_zmq_buffer is None:
             return None
-        seq = self._depth_zmq_buffer.wait_new(self._depth_zmq_seq, timeout=timeout)
-        if seq == self._depth_zmq_seq:
-            return None
-        self._depth_zmq_seq = seq
-        item = self._depth_zmq_buffer.read()
+        self._depth_zmq_seq, item = self._depth_zmq_buffer.wait_and_read(self._depth_zmq_seq, timeout=timeout)
         if item is None:
             return None
         return DepthPacket(*item).encode()
@@ -1328,11 +1321,8 @@ class BaseCamera:
         """Wait for the next new WebRTC frame; None on timeout."""
         if not self._enable_webrtc or self._webrtc_buffer is None:
             return None
-        seq = self._webrtc_buffer.wait_new(self._webrtc_seq, timeout=timeout)
-        if seq == self._webrtc_seq:
-            return None
-        self._webrtc_seq = seq
-        return self._webrtc_buffer.read()
+        self._webrtc_seq, item = self._webrtc_buffer.wait_and_read(self._webrtc_seq, timeout=timeout)
+        return item
 
     def get_webrtc_codec(self):
         """Return the webrtc codec setting."""
