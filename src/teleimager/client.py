@@ -835,18 +835,18 @@ class TeleImageClient:
     _instances: Dict[str, "TeleImageClient"] = {}
     _instances_lock = threading.Lock()
 
-    def __new__(cls, topic, server_host, color_port, request_bgr: bool = False, depth_port: Optional[int] = None):
+    def __new__(cls, camera_topic, server_host, color_port, request_bgr: bool = False, depth_port: Optional[int] = None):
         if color_port is None:
-            raise ValueError(f"[Teleimager] Camera '{topic}' requires color_zmq_port (check enable_color_zmq in the server config)")
+            raise ValueError(f"[Teleimager] Camera '{camera_topic}' requires color_zmq_port (check enable_color_zmq in the server config)")
         if depth_port is not None and zstd is None:
             raise RuntimeError("[Teleimager] depth streaming requires zstandard: pip install 'teleimager[depth]'")
         with cls._instances_lock:
-            existing = cls._instances.get(topic)
+            existing = cls._instances.get(camera_topic)
             if existing is not None:
-                logger_mp.warning(f"[Teleimager] Camera '{topic}' already has a client; returning the existing instance.")
+                logger_mp.warning(f"[Teleimager] Camera '{camera_topic}' already has a client; returning the existing instance.")
                 return existing
             instance = super().__new__(cls)
-            cls._instances[topic] = instance
+            cls._instances[camera_topic] = instance
             return instance
 
     def __init__(self, camera_topic, server_host, color_port, request_bgr: bool = False, depth_port: Optional[int] = None):
