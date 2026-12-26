@@ -173,7 +173,7 @@ class ZMQ_PublisherThread(threading.Thread):
         self._socket = None
         self._running = True
         self._queue = queue.Queue(maxsize=1)  # Only keep the latest message to prevent memory bloat
-        self._started = threading.Event()
+        self._startup_done = threading.Event()
 
     def send(self, data: Any) -> None:
         """Send latest data to the publisher queue, dropping stale data if needed.
@@ -222,7 +222,7 @@ class ZMQ_PublisherThread(threading.Thread):
             self._socket.bind(f"tcp://{self._host}:{self._port}")
 
             # Signal that socket is ready
-            self._started.set()
+            self._startup_done.set()
             while self._running:
                 try:
                     # Get data from queue with timeout to allow checking _running
@@ -258,10 +258,12 @@ class ZMQ_PublisherThread(threading.Thread):
                 except Exception as e:
                     logger_mp.warning(f"[Teleimager] Error closing socket in cleanup: {e}")
                 self._socket = None
+            # Also wake waiters when socket initialization failed.
+            self._startup_done.set()
 
     def wait_for_start(self, timeout: float = 1.0) -> bool:
         """Wait until socket context is ready"""
-        return self._started.wait(timeout=timeout)
+        return self._startup_done.wait(timeout=timeout) and self._socket is not None
 
 class ZMQ_PublisherManager:
     """Centralized management of ZMQ publishers"""
@@ -280,6 +282,7 @@ class ZMQ_PublisherManager:
             publisher_thread.start()
             # Wait for the thread to start and socket to be ready
             if not publisher_thread.wait_for_start(timeout=5.0):  # Increase timeout to 5 seconds
+                publisher_thread.stop()
                 raise ConnectionError(f"Publisher thread failed to start for {host}:{port}")
 
             return publisher_thread
@@ -446,7 +449,7 @@ class ZMQ_SubscriberThread(threading.Thread):
 
         self._socket = None
         self._running = True
-        self._started = threading.Event()
+        self._startup_done = threading.Event()
 
         self._payload_buffer = TripleRingBuffer()
         self._fps_monitor = SimpleFPSMonitor(window_size=10)
@@ -495,7 +498,7 @@ class ZMQ_SubscriberThread(threading.Thread):
         
     def wait_for_start(self, timeout: float = 1.0) -> bool:
         """Wait until socket context is ready"""
-        return self._started.wait(timeout=timeout)
+        return self._startup_done.wait(timeout=timeout) and self._socket is not None
 
     # --------------------------------------------------------
     # public api
@@ -543,7 +546,7 @@ class ZMQ_SubscriberThread(threading.Thread):
             poller.register(self._socket, zmq.POLLIN)
 
             # Signal that socket is ready
-            self._started.set()
+            self._startup_done.set()
 
             empty_polls = 0
             stall_threshold = max(1, int(STALL_SECONDS * 1000 / 100))
@@ -599,6 +602,8 @@ class ZMQ_SubscriberThread(threading.Thread):
                 except Exception as e:
                     logger_mp.warning(f"[Teleimager] Error closing socket in cleanup: {e}")
                 self._socket = None
+            # Also wake waiters when socket initialization failed.
+            self._startup_done.set()
 
 class ZMQ_SubscriberManager:
     """Centralized management of ZMQ subscribers."""
@@ -619,6 +624,7 @@ class ZMQ_SubscriberManager:
             subscriber_thread.start()
             # Wait for the thread to start and socket to be ready
             if not subscriber_thread.wait_for_start(timeout=1.0):
+                subscriber_thread.stop()
                 raise ConnectionError(f"Subscriber thread failed to start for {host}:{port}")
             return subscriber_thread
         except Exception as e:
