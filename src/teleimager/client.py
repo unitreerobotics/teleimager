@@ -494,9 +494,7 @@ class ZMQ_SubscriberThread(threading.Thread):
         while self._running:
             try:
                 jpg_bytes = self._bgr_decode_queue.get(timeout=0.1)
-                if jpg_bytes is None:
-                    self._bgr_decode_queue.task_done()
-                    continue
+                # A poll timeout also clears the last decoded frame.
                 img_numpy = self._decode_image(jpg_bytes)
                 self._bgr_buffer.write(img_numpy)
                 self._bgr_decode_queue.task_done()
@@ -520,7 +518,9 @@ class ZMQ_SubscriberThread(threading.Thread):
         if self._transform is not None:
             return TeleImage(fps=current_fps, jpg=None, depth=payload)
         if self._request_bgr:
-            return TeleImage(fps=current_fps, jpg=payload, bgr=self._bgr_buffer.read())
+            # The decoder may still be processing a frame from before the timeout.
+            bgr = self._bgr_buffer.read() if payload is not None else None
+            return TeleImage(fps=current_fps, jpg=payload, bgr=bgr)
         return TeleImage(fps=current_fps, jpg=payload)
 
     def stop(self) -> None:

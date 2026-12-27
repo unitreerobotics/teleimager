@@ -48,5 +48,32 @@ class DecoderQueueTest(TestCase):
     def test_decoder_wins_during_timeout(self):
         self.run_subscriber(DecoderWinsQueue(maxsize=1), False)
 
+    def test_timeout_hides_decoded_frame_before_decoder_catches_up(self):
+        subscriber = client.ZMQ_SubscriberThread("localhost", 1234, context=Mock())
+        subscriber._request_bgr = True
+        subscriber._bgr_buffer = client.TripleRingBuffer()
+        previous = object()
+        subscriber._bgr_buffer.write(previous)
+        subscriber._payload_buffer.write(b"frame")
+        self.assertIs(subscriber.recv().bgr, previous)
+
+        subscriber._payload_buffer.write(None)
+        self.assertIsNone(subscriber.recv().bgr)
+
+    def test_decoder_clears_previous_frame_on_timeout(self):
+        subscriber = client.ZMQ_SubscriberThread("localhost", 1234, context=Mock())
+        subscriber._bgr_buffer = client.TripleRingBuffer()
+        subscriber._bgr_buffer.write(object())
+        subscriber._bgr_decode_queue = Mock()
+
+        def last_poll(timeout):
+            subscriber._running = False
+            return None
+
+        subscriber._bgr_decode_queue.get.side_effect = last_poll
+        subscriber._decoder_loop()
+        subscriber._bgr_decode_queue.task_done.assert_called_once_with()
+        self.assertIsNone(subscriber._bgr_buffer.read())
+
     def test_replaced_frames_are_marked_done(self):
         self.run_subscriber(queue.Queue(maxsize=1), True)
