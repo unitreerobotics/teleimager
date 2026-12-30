@@ -8,7 +8,7 @@ authors = [
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.11,<3.13"
 keywords = ["camera", "streaming", "webrtc", "zeromq", "robotics", "teleoperation", "uvc", "v4l2", "realsense", "gstreamer"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -16,7 +16,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Video :: Capture",
@@ -38,16 +37,12 @@ dependencies = [
 viewer = ["opencv-python"]
 # Server base: v4l2 + WebRTC. JPEG codec (PyTurboJPEG) already in core.
 # execute: pip install -e ".[server]"
-# Version pins: server.py monkey-patches aiortc *internal* APIs not covered by
-# semver — the h264/vpx module-level bitrate constants and H264Encoder._encode_frame
-# (relying on _split_bitstream / target_bitrate). aiortc also couples tightly to a
-# specific PyAV major per minor (1.14.x ⇒ PyAV 15.x/16.x), and 1.12.0 reworked the
-# vpx module. So we pin to the verified-compatible window; bump deliberately after
-# re-testing WebRTC encode against a new aiortc/av pair.
+# server.py adapts aiortc 1.18's private H.264 hook; keep the PyAV bound in sync.
+# Let aiortc set the cryptography requirements.
 server = [
     "aiohttp>=3.9,<4.0",
-    "aiortc>=1.14.0,<1.15.0",
-    "av>=15.0.0,<17.0.0",
+    "aiortc>=1.18,<1.19",
+    "av>=15",
     "psutil",
 ]
 # Optional hardware backends (lazy-imported; skip them and the server still runs).

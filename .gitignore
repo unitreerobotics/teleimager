@@ -3,6 +3,7 @@ build/
 *pycache*
 *.pyc
 *.egg-info
+tests/
 *.pem
 *.srl
 *.csr

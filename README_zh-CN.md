@@ -77,7 +77,8 @@ bash ~/miniconda3/miniconda.sh -b -u -p ~/miniconda3 && rm ~/miniconda3/minicond
 source ~/miniconda3/bin/activate && conda init --all
 
 # 创建并激活项目环境
-conda create -n teleimager python=3.10 -y
+# 需要 Python 3.11 或 3.12。从 3.10 升级时请新建环境。
+conda create -n teleimager python=3.11 -y
 conda activate teleimager
 ```
 
@@ -107,6 +108,8 @@ conda activate teleimager
 | + RealSense 深度 | `[depth]` | 增加 `zstandard`；仅在开启 `enable_depth_zmq` 时需要 |
 | + 全部（不含 GStreamer） | `[all]` | 等价于 viewer + server + UVC + RealSense + depth |
 | + GStreamer | 无 pip 包 | PyGObject + 系统插件——见表格下方的引用块 |
+
+> **Jetson / ARM64**：优先安装 `[server]` 或 `[uvc]`。若 PyPI 没有匹配的 `pyrealsense2` wheel，`[realsense]` 和 `[all]` 会安装失败。使用 RealSense 时，请为当前 Python 环境单独构建匹配设备固件的 librealsense Python 绑定。WebRTC 使用官方 cryptography wheel 时无需升级系统 OpenSSL。
 
 > `driver_type: gstreamer` 是唯一没有 pip extra 的后端：PyGObject 必须跟解释器走，GStreamer 本体来自系统。
 >

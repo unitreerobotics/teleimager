@@ -25,7 +25,7 @@ try:
     from aiortc import RTCPeerConnection, RTCSessionDescription, MediaStreamTrack
     from aiortc.rtcrtpsender import RTCRtpSender
     from aiortc.contrib.media import MediaRelay
-    from aiortc.codecs import h264
+    from aiortc.codecs import h264, vpx
 except ImportError as e:
     logger_mp.error(
         f"[Teleimager] Server dependencies not installed (missing '{e.name}').\n"
@@ -104,8 +104,7 @@ def load_server_config(cli_path=None):
 
 
 # ========================================================
-# WebRTC global encoder config (bitrate caps + GOP).
-# aiortc's bitrate constants are module-level, so this is global by design.
+# WebRTC encoder (process-wide; configure before starting senders)
 # ========================================================
 _GOP_LENGTH = 60  # frames between keyframes; default 2s at the configured fps
 _WEBRTC_FPS = 30  # encoder frame rate; kept in sync with the camera config
@@ -113,13 +112,18 @@ _WEBRTC_FPS = 30  # encoder frame rate; kept in sync with the camera config
 # H.264 encoders as (FFmpeg name, options). A hardware one is used when this
 # FFmpeg build has it and it opens at startup; otherwise libx264 (CPU).
 _SW_H264 = ("libx264", {"preset": "ultrafast", "tune": "zerolatency", "threads": "1"})
-_HW_H264 = [("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"}), 
-            ("h264_nvmpi", {}),
-            ("h264_nvv4l2enc", {})]
+_HW_H264 = (
+    ("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"}),
+    ("h264_nvmpi", {}),
+    ("h264_nvv4l2enc", {}),
+)
 _H264_ENCODER = _SW_H264
+_H264_ENCODE_FRAME = h264.H264Encoder._encode_frame
 
-def _open_h264(name, options, width=640, height=480, bitrate=1_000_000):
-    """Open an H.264 encoder; the defaults are the fixed capability-probe frame."""
+
+def _open_h264(encoder, width, height, bitrate):
+    """Open an H.264 encoder with TeleImager's latency and GOP options."""
+    name, options = encoder
     codec = av.CodecContext.create(name, "w")
     codec.width = width
     codec.height = height
@@ -131,72 +135,64 @@ def _open_h264(name, options, width=640, height=480, bitrate=1_000_000):
     codec.open()
     return codec
 
+
+def _probe_h264():
+    for encoder in _HW_H264:
+        try:
+            codec = _open_h264(encoder, 640, 480, 1_000_000)
+            codec.encode(av.VideoFrame(640, 480, format="yuv420p"))
+            return encoder
+        except Exception as e:
+            logger_mp.debug(f"[Teleimager] H.264 hardware encoder {encoder[0]} not available: {e}")
+    return _SW_H264
+
+
+def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
+    # Mirror aiortc's reset threshold so it never reopens with stock x264 options.
+    codec = self.codec
+    if codec and (frame.width != codec.width or frame.height != codec.height
+                  or abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate):
+        self.reset()
+    if self.codec is None:
+        try:
+            self.codec = _open_h264(_H264_ENCODER, frame.width, frame.height, target_bitrate)
+        except Exception as e:
+            if _H264_ENCODER == _SW_H264:
+                raise
+            logger_mp.warning(f"[Teleimager] {_H264_ENCODER[0]} failed to open, using libx264: {e}")
+            self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
+        self._frame_count = 0
+
+    # Keep aiortc's keyframe requests, bitstream handling and RTP packetization.
+    force_keyframe = force_keyframe or self._frame_count % _GOP_LENGTH == 0
+    self._frame_count += 1
+    yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
+
+
 def _apply_webrtc_config(server_config):
     global _GOP_LENGTH, _WEBRTC_FPS, _H264_ENCODER
+    cameras = [c for c in (server_config or {}).get("camera", {}).values() if c.get("enable_webrtc")]
+    if not cameras:
+        return
+
     cfg = (server_config or {}).get("webrtc", {})
     bitrate = cfg.get("bitrate", {})
-    from aiortc.codecs import vpx
     for key, attr in (("min", "MIN_BITRATE"), ("default", "DEFAULT_BITRATE"), ("max", "MAX_BITRATE")):
         if key in bitrate and int(bitrate[key]) >= 100_000:
             setattr(h264, attr, int(bitrate[key]))
             setattr(vpx, attr, int(bitrate[key]))
-    cameras = [c for c in (server_config or {}).get("camera", {}).values() if c.get("enable_webrtc")]
-    if not cameras: return
 
     fps = {int(c.get("fps", 30)) for c in cameras}
     _WEBRTC_FPS = fps.pop() if len(fps) == 1 else 30
-    gop = cfg.get("gop_length")
-    _GOP_LENGTH = int(gop) if gop and int(gop) > 0 else _WEBRTC_FPS * 2
-
+    gop = int(cfg.get("gop_length") or 0)
+    _GOP_LENGTH = gop if gop > 0 else _WEBRTC_FPS * 2
     codecs = {(c.get("webrtc_codec") or "h264").lower() for c in cameras}
-    if codecs - {"vp8"}:
-        for name, options in _HW_H264:
-            try:
-                list(_open_h264(name, options).encode(av.VideoFrame(640, 480, format="yuv420p")))
-                _H264_ENCODER = (name, options)
-                break
-            except Exception:
-                logger_mp.debug(f"[Teleimager] H.264 hardware encoder {name} not available")
+    _H264_ENCODER = _probe_h264() if codecs - {"vp8"} else _SW_H264
+    h264.H264Encoder._encode_frame = _h264_encode_frame
     encoders = ", ".join("vp8 (libvpx)" if c == "vp8" else f"h264 ({_H264_ENCODER[0]})" for c in sorted(codecs))
-    logger_mp.info(f"[Teleimager] WebRTC encoder: {encoders}, bitrate min/default/max={h264.MIN_BITRATE}/{h264.DEFAULT_BITRATE}/{h264.MAX_BITRATE}, gop={_GOP_LENGTH}, fps={_WEBRTC_FPS}")
+    logger_mp.info(f"[Teleimager] WebRTC encoder: {encoders}, bitrate min/default/max="
+                   f"{h264.MIN_BITRATE}/{h264.DEFAULT_BITRATE}/{h264.MAX_BITRATE}, gop={_GOP_LENGTH}, fps={_WEBRTC_FPS}")
 
-# ========================================================
-# H.264 encode (patch aiortc's H264Encoder)
-# ========================================================
-def h264_encode_frame(self, frame: av.VideoFrame, force_keyframe: bool):
-    if self.codec and (frame.width != self.codec.width or frame.height != self.codec.height):
-        self.codec = None
-
-    if self.codec is None:
-        # Fall back to libx264 when the hardware encoder cannot open (e.g. session limit).
-        for name, options in (_H264_ENCODER, _SW_H264):
-            try:
-                self.codec = _open_h264(name, options, frame.width, frame.height, self.target_bitrate)
-                if name != _H264_ENCODER[0]:
-                    logger_mp.info(f"[Teleimager] H.264 encoder: {name} ({frame.width}x{frame.height}@{_WEBRTC_FPS})")
-                break
-            except Exception as e:
-                logger_mp.warning(f"[Teleimager] {name} failed to open: {e}")
-        if self.codec is None:
-            return
-        self.frame_count = 0
-        force_keyframe = True
-
-    if not force_keyframe and hasattr(self, "frame_count") and self.frame_count % _GOP_LENGTH == 0:
-        force_keyframe = True
-    
-    self.frame_count = self.frame_count + 1 if hasattr(self, "frame_count") else 1
-    frame.pict_type = av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
-
-    try:
-        for packet in self.codec.encode(frame):
-            data = bytes(packet)
-            if data:
-                yield from self._split_bitstream(data)
-    except Exception as e:
-        logger_mp.warning(f"[Teleimager] Encode error: {e}")
-
-h264.H264Encoder._encode_frame = h264_encode_frame
 
 # ========================================================
 # Embed HTML and JS directly
@@ -511,11 +507,10 @@ class WebRTC_PublisherThread(threading.Thread):
         self._pcs.add(pc)
         self._connected.set()
 
-        # CORE LOGIC: Use MediaRelay to subscribe
-        # This ensures encoding happens only once globally
+        # Share source frames across peers; each sender encodes independently.
         if self._video_track and self._relay:
             try:
-                relayed_track = self._relay.subscribe(self._video_track)
+                relayed_track = self._relay.subscribe(self._video_track, buffered=False)
                 transceiver = pc.addTransceiver(relayed_track, direction="sendonly")
                 capabilities = RTCRtpSender.getCapabilities("video")
                 client_codec = params.get("codec")
@@ -2567,7 +2562,7 @@ class TeleImageServer:
                 try:
                     camera._update_frame()
                 except Exception as e:
-                    logger_mp.error(f"[Teleimager] Error updating frame for {cam_topic} camera")
+                    logger_mp.error(f"[Teleimager] Error updating frame for {cam_topic} camera: {e}")
                     self._stop_event.set()
                     break
         except Exception as e:
@@ -2589,7 +2584,7 @@ class TeleImageServer:
                 no_frame_warned = False
                 self._zmq_publisher_manager.publish(message, camera.get_color_zmq_port())
         except Exception as e:
-            logger_mp.error(f"[Teleimager] Failed to publish zmq frame from {cam_topic} camera.")
+            logger_mp.error(f"[Teleimager] Failed to publish zmq frame from {cam_topic} camera: {e}")
             self._stop_event.set()
 
     def _depth_zmq_pub(self, cam_topic: str, camera: BaseCamera):
@@ -2629,7 +2624,7 @@ class TeleImageServer:
                     logger_mp.warning(f"[Teleimager] {cam_topic} produced no new frame for 0.5s.")
                     no_frame_warned = True
         except Exception as e:
-            logger_mp.error(f"[Teleimager] Failed to publish rtc frame from {cam_topic} camera.")
+            logger_mp.error(f"[Teleimager] Failed to publish rtc frame from {cam_topic} camera: {e}")
             self._stop_event.set()
 
     def _clean_up(self):

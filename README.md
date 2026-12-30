@@ -77,7 +77,8 @@ bash ~/miniconda3/miniconda.sh -b -u -p ~/miniconda3 && rm ~/miniconda3/minicond
 source ~/miniconda3/bin/activate && conda init --all
 
 # Create and activate the project environment
-conda create -n teleimager python=3.10 -y
+# Python 3.11 or 3.12 is required. Use a fresh environment when upgrading from 3.10.
+conda create -n teleimager python=3.11 -y
 conda activate teleimager
 ```
 
@@ -107,6 +108,8 @@ A *backend* is the capture driver TeleImager uses to talk to a camera. They're l
 | + RealSense depth | `[depth]` | Adds `zstandard`; only needed when `enable_depth_zmq` is enabled |
 | + Everything (except GStreamer) | `[all]` | Equivalent to viewer + server + UVC + RealSense + depth |
 | + GStreamer | no pip package | PyGObject + system plugins — see the note under this table |
+
+> **Jetson / ARM64**: Start with `[server]` or `[uvc]`. If PyPI lacks a matching `pyrealsense2` wheel, `[realsense]` and `[all]` will fail to install. For RealSense, build the librealsense Python bindings for your active interpreter and device firmware. WebRTC does not require a system OpenSSL upgrade when using official cryptography wheels.
 
 > `driver_type: gstreamer` is the one backend with no pip extra: PyGObject must match your interpreter, GStreamer comes from the system.
 >
