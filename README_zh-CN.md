@@ -138,7 +138,27 @@ pip install -e ".[server]"        # 如 ".[uvc]"、".[all]"
 pip install "teleimager[server]"  # 如 "teleimager[uvc]"、"teleimager[all]"
 ```
 
-#### 1.3.3 授予相机访问权限（仅 UVC 需要）
+#### 1.3.3 硬件加速（可选）
+
+WebRTC 的 H.264 输出会在启动时自动探测可用的硬件编码器，硬件不可用或失败时自动回退到 libx264：
+
+| 平台 | 优先编码器 |
+|---|---|
+| Rockchip RK3588 | `h264_rkmpp` → `h264_v4l2m2m` |
+| Jetson / Tegra | `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` |
+| x86 NVIDIA | `h264_nvenc` |
+| 回退 | `libx264` |
+
+硬件支持取决于当前 PyAV/FFmpeg 构建和平台内核驱动。已提供包含 FFmpeg 8.1.4、Rockchip MPP、libx264 和 libvpx 的 RK3588 预编译 wheel，可从 [hardware-acceleration-v1 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v1) 下载：
+
+```bash
+pip install "teleimager[server]" \
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v1/av-18.1.1+rkmpp-cp311-abi3-manylinux_2_31_aarch64.whl"
+```
+
+该 wheel 面向 Linux aarch64（glibc ≥ 2.31）和 CPython 3.11+，需要 Rockchip MPP 内核接口（`/dev/mpp_service` 和 `/dev/dma_heap/*`）。非 root 用户需执行一次 `--setup-permissions`；root 无需额外权限。该 wheel 支持 H.264/HEVC 硬编码；VP8 仍使用软件 `libvpx`，因为当前 FFmpeg 构建没有 VP8 硬件编码器。
+
+#### 1.3.4 授予相机访问权限（UVC / 硬件编码权限）
 
 V4L2 开箱即用（`/dev/video*` 带 logind 给的 ACL）；USB video class 不行——节点保持 root 所有，`libusb_open()` 打开 `/dev/bus/usb/...` 会 EACCES。执行一次即可（它写一条 udev 规则、一条 sudoers 条目，并把你加入 `video` 组）：
 
@@ -146,9 +166,9 @@ V4L2 开箱即用（`/dev/video*` 带 logind 给的 ACL）；USB video class 不
 sudo "$(which teleimager-server)" --setup-permissions   # $(which ...) 才能在 sudo 的 secure_path 下找到
 ```
 
-跳过的话，服务端启动时会提示你并给出同一条命令。执行完之后 SSH 需重连，桌面终端需重新登录。
+跳过的话，服务端启动时会提示你并给出同一条命令。执行完之后 SSH 需重连，桌面终端需重新登录。该命令同时为 `video` 组授予 `/dev/mpp_service` 和 `/dev/dma_heap/*` 的访问权限，用于 RK3588 硬件编码；root 无需这些规则。
 
-#### 1.3.4 配置 TLS 证书（仅 WebRTC）
+#### 1.3.5 配置 TLS 证书（仅 WebRTC）
 
 详情参见 [CA 说明](https://github.com/unitreerobotics/xr_teleoperate/wiki/CA)。也可用 openssl 快速生成一份自签名证书：
 

@@ -138,7 +138,27 @@ pip install -e ".[server]"        # e.g. ".[uvc]", ".[all]"
 pip install "teleimager[server]"  # e.g. "teleimager[uvc]", "teleimager[all]"
 ```
 
-#### 1.3.3 Grant camera access (UVC only)
+#### 1.3.3 Hardware acceleration (optional)
+
+For WebRTC H.264 output, TeleImager probes available hardware encoders at startup and falls back to libx264 automatically:
+
+| Platform | Preferred encoders |
+|---|---|
+| Rockchip RK3588 | `h264_rkmpp` → `h264_v4l2m2m` |
+| Jetson / Tegra | `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` |
+| x86 NVIDIA | `h264_nvenc` |
+| Fallback | `libx264` |
+
+Hardware support depends on the PyAV/FFmpeg build and the platform kernel driver. A prebuilt RK3588 wheel with FFmpeg 8.1.4, Rockchip MPP, libx264 and libvpx is available from the [hardware-acceleration-v1 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v1):
+
+```bash
+pip install "teleimager[server]" \
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v1/av-18.1.1+rkmpp-cp311-abi3-manylinux_2_31_aarch64.whl"
+```
+
+That wheel targets Linux aarch64 (glibc ≥ 2.31) and CPython 3.11+. It needs the Rockchip MPP kernel interface (`/dev/mpp_service` and `/dev/dma_heap/*`). Non-root users should run `--setup-permissions` once; root needs no extra permission. H.264/HEVC hardware encoding is available in the wheel; VP8 remains software (`libvpx`) because this FFmpeg build has no hardware VP8 encoder.
+
+#### 1.3.4 Grant camera access (UVC / hardware encoding permissions)
 
 V4L2 works out of the box: `/dev/video*` gets a logind ACL. USB video class does not — its node stays root-owned, so `libusb_open()` on `/dev/bus/usb/...` fails with EACCES. Run once (it writes a udev rule and a sudoers entry, and adds you to `video`):
 
@@ -146,9 +166,9 @@ V4L2 works out of the box: `/dev/video*` gets a logind ACL. USB video class does
 sudo "$(which teleimager-server)" --setup-permissions   # $(which ...) survives sudo's secure_path
 ```
 
-Skip it and the server says so when it starts, printing the same command. Afterwards SSH needs a reconnect and a desktop terminal a fresh login.
+Skip it and the server says so when it starts, printing the same command. Afterwards SSH needs a reconnect and a desktop terminal a fresh login. The same command also grants `video` group access to `/dev/mpp_service` and `/dev/dma_heap/*` for RK3588 hardware encoding; root does not need these rules.
 
-#### 1.3.4 Configure TLS certificates (WebRTC only)
+#### 1.3.5 Configure TLS certificates (WebRTC only)
 
 See the [CA guide](https://github.com/unitreerobotics/xr_teleoperate/wiki/CA) for details. Or generate a self-signed pair quickly with openssl:
 
