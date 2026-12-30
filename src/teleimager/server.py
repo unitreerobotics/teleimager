@@ -106,19 +106,43 @@ def load_server_config(cli_path=None):
 # ========================================================
 # WebRTC encoder (process-wide; configure before starting senders)
 # ========================================================
+# Process-wide WebRTC encoder settings
 _GOP_LENGTH = 60  # frames between keyframes; default 2s at the configured fps
 _WEBRTC_FPS = 30  # encoder frame rate; kept in sync with the camera config
 
-# H.264 encoders as (FFmpeg name, options). A hardware one is used when this
-# FFmpeg build has it and it opens at startup; otherwise libx264 (CPU).
+# H.264 software fallback (CPU)
 _SW_H264 = ("libx264", {"preset": "ultrafast", "tune": "zerolatency", "threads": "1"})
-_HW_H264 = (
-    ("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"}),
-    ("h264_nvmpi", {}),
-    ("h264_nvv4l2enc", {}),
-)
+
+# H.264 hardware encoders as (FFmpeg name, options). A hardware one is used
+# when this FFmpeg build has it and it opens at startup; otherwise libx264.
+_H264_NVENC = ("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"})
+_H264_NVMPI = ("h264_nvmpi", {})
+_H264_NVV4L2 = ("h264_nvv4l2enc", {})
+_H264_RKMPP = ("h264_rkmpp", {})
+_H264_V4L2 = ("h264_v4l2m2m", {})
+_HW_H264 = (_H264_NVENC, _H264_NVMPI, _H264_NVV4L2, _H264_RKMPP, _H264_V4L2)
+
+# Startup probe result; new senders use this as their default encoder.
+# Per-sender fallback state lives on the encoder instance.
 _H264_ENCODER = _SW_H264
+
+# Original aiortc implementation (bitstream splitting and RTP packetization)
 _H264_ENCODE_FRAME = h264.H264Encoder._encode_frame
+
+
+def _h264_candidates():
+    """Prefer the current platform's hardware encoders; probing picks the first working one."""
+    try:
+        compatible = Path("/proc/device-tree/compatible").read_text(errors="ignore").lower()
+    except OSError:
+        compatible = ""
+    if "rockchip" in compatible:
+        preferred = (_H264_RKMPP, _H264_V4L2)
+    elif "nvidia" in compatible or "tegra" in compatible or Path("/etc/nv_tegra_release").exists():
+        preferred = (_H264_NVMPI, _H264_NVV4L2, _H264_NVENC)
+    else:
+        preferred = (_H264_NVENC,)
+    return preferred + tuple(encoder for encoder in _HW_H264 if encoder not in preferred)
 
 
 def _open_h264(encoder, width, height, bitrate):
@@ -137,7 +161,11 @@ def _open_h264(encoder, width, height, bitrate):
 
 
 def _probe_h264():
-    for encoder in _HW_H264:
+    available = getattr(av, "codecs_available", None)
+    for encoder in _h264_candidates():
+        if available is not None and encoder[0] not in available:
+            logger_mp.debug(f"[Teleimager] H.264 encoder {encoder[0]} not built into FFmpeg")
+            continue
         try:
             codec = _open_h264(encoder, 640, 480, 1_000_000)
             codec.encode(av.VideoFrame(640, 480, format="yuv420p"))
@@ -154,19 +182,34 @@ def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
                   or abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate):
         self.reset()
     if self.codec is None:
+        # Per-sender encoder: starts from the process-wide probe result and only
+        # ever downgrades this sender, so one failing sender cannot affect others.
+        encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
         try:
-            self.codec = _open_h264(_H264_ENCODER, frame.width, frame.height, target_bitrate)
+            self.codec = _open_h264(encoder, frame.width, frame.height, target_bitrate)
         except Exception as e:
-            if _H264_ENCODER == _SW_H264:
+            if encoder == _SW_H264:
                 raise
-            logger_mp.warning(f"[Teleimager] {_H264_ENCODER[0]} failed to open, using libx264: {e}")
+            logger_mp.warning(f"[Teleimager] {encoder[0]} failed to open, using libx264: {e}")
+            self._teleimager_encoder = _SW_H264
             self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
         self._frame_count = 0
 
     # Keep aiortc's keyframe requests, bitstream handling and RTP packetization.
     force_keyframe = force_keyframe or self._frame_count % _GOP_LENGTH == 0
     self._frame_count += 1
-    yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
+    try:
+        yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
+    except av.error.FFmpegError as e:
+        encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
+        if encoder == _SW_H264:
+            raise
+        logger_mp.warning(f"[Teleimager] {encoder[0]} encode failed, falling back to libx264: {e}")
+        self._teleimager_encoder = _SW_H264
+        self.reset()
+        self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
+        self._frame_count = 1
+        yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=True, target_bitrate=target_bitrate)
 
 
 def _apply_webrtc_config(server_config):
@@ -833,7 +876,9 @@ def setup_permissions(requested_user=None):
     # headless, which have no seat.
     udev_rule = ('SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", '
                  'ENV{ID_USB_INTERFACES}=="*:0e01??:*", '
-                 'GROUP="video", MODE="0660", TAG+="uaccess"\n')
+                 'GROUP="video", MODE="0660", TAG+="uaccess"\n'
+                 'SUBSYSTEM=="mpp_class", GROUP="video", MODE="0660", TAG+="uaccess"\n'
+                 'SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660", TAG+="uaccess"\n')
     try:
         with open(udev_rule_path, "w") as f:
             f.write(udev_rule)
@@ -847,6 +892,8 @@ def setup_permissions(requested_user=None):
     # synthetic 'change' to pick up the ACL without a replug.
     _run(["udevadm", "control", "--reload-rules"])
     _run(["udevadm", "trigger", "--subsystem-match=usb", "--action=change"])
+    _run(["udevadm", "trigger", "--subsystem-match=mpp_class", "--action=change"])
+    _run(["udevadm", "trigger", "--subsystem-match=dma_heap", "--action=change"])
 
     needs_relogin = False
     if user:
