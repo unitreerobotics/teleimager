@@ -87,6 +87,90 @@ except Exception as e:
 # ========================================================
 # Utility tools
 # ========================================================
+class PlatformInfo:
+    """Host information at startup, independent of PyAV and camera drivers."""
+    def __init__(self):
+        self.system = platform.system()
+        self.machine = platform.machine()
+        self.kernel = platform.release()
+        self.python = platform.python_version()
+        self.libc = platform.libc_ver()
+        self.cpu_count = os.cpu_count()
+        self.cpu = platform.processor() or self.machine
+        self.distro = self.system
+        if self.system == "Linux":
+            with contextlib.suppress(OSError):
+                self.distro = platform.freedesktop_os_release().get("PRETTY_NAME", self.system)
+            with contextlib.suppress(OSError):
+                with open("/proc/cpuinfo", errors="replace") as f:
+                    for line in f:
+                        if line.partition(":")[0].strip() == "model name":
+                            self.cpu = line.partition(":")[2].strip()
+                            break
+
+        self.isolated_cpus = set()
+        if self.system == "Linux":
+            with contextlib.suppress(OSError, ValueError):
+                isolated = Path("/sys/devices/system/cpu/isolated").read_text().strip()
+                for group in filter(None, isolated.split(",")):
+                    first, _, last = group.partition("-")
+                    self.isolated_cpus.update(range(int(first), int(last or first) + 1))
+
+        self.model = self._device_tree("model")
+        self.compatible = tuple(filter(None, self._device_tree("compatible").lower().split("\0")))
+        self.soc = next((c.split(",", 1)[1] for c in self.compatible
+                         if c.startswith(("rockchip,rk", "nvidia,tegra"))), "")
+        if any(c.startswith("rockchip,") for c in self.compatible):
+            self.vendor = "rockchip"
+        elif self.soc.startswith("tegra") or Path("/etc/nv_tegra_release").exists():
+            self.vendor = "nvidia"
+        else:
+            self.vendor = ""
+
+    @staticmethod
+    def _device_tree(name):
+        for root in ("/proc/device-tree", "/sys/firmware/devicetree/base"):
+            with contextlib.suppress(OSError):
+                return (Path(root) / name).read_text(errors="replace").rstrip("\0\n")
+        return ""
+
+    @property
+    def is_rk3588(self):
+        return self.soc in ("rk3588", "rk3588s")
+
+    @property
+    def supports_rkmpp_wheel(self):
+        """Match the v2 wheel's platform and ABI, not device access or driver readiness."""
+        libc, version = self.libc
+        return (self.is_rk3588 and self.system == "Linux" and self.machine == "aarch64"
+                and sys.implementation.name == "cpython" and sys.version_info >= (3, 11)
+                and libc == "glibc" and version.count(".") >= 1
+                and all(part.isdigit() for part in version.split(".")[:2])
+                and tuple(map(int, version.split(".")[:2])) >= (2, 31))
+
+    def __str__(self):
+        lines = [f"{self.system} / {self.distro}" if self.distro != self.system else self.system]
+        hardware = " / ".join(filter(None, (self.machine, self.vendor, self.soc)))
+        if hardware:
+            lines.append(f"hardware: {hardware}")
+        if self.model:
+            lines.append(f"board: {self.model}")
+        cpu = f"{self.cpu} / {self.cpu_count} cores"
+        lines.append(f"cpu: {cpu}")
+        if self.isolated_cpus:
+            lines.append(f"isolated: {sorted(self.isolated_cpus)}")
+        lines.append(f"runtime: kernel {self.kernel}")
+        libc = " ".join(filter(None, self.libc))
+        lines.append(f"python: {self.python}" + (f" / {libc}" if libc else ""))
+        if self.compatible:
+            lines.append("compatible:")
+            lines.extend(f"  {item}" for item in self.compatible)
+        return "\n".join(lines)
+
+
+PLATFORM = PlatformInfo()
+
+
 class TripleRingBuffer:
     def __init__(self):
         self.buffer = [None, None, None]
@@ -970,7 +1054,7 @@ class TeleImageClient:
 # ========================================================
 
 def main():
-    logger_mp.info(f"[Teleimager] TeleImager v{__version__} on {platform.system()} {platform.machine()}")
+    logger_mp.info(f"[Teleimager] TeleImager v{__version__}\n{PLATFORM}")
 
     # command line args
     import argparse

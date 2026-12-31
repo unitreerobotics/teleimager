@@ -149,12 +149,14 @@ WebRTC 的 H.264 输出会在启动时自动探测可用的硬件编码器，硬
 | x86 NVIDIA | `h264_nvenc` |
 | 回退 | `libx264` |
 
-硬件支持取决于当前 PyAV/FFmpeg 构建和平台内核驱动。已提供包含 FFmpeg 8.1.4、Rockchip MPP、libx264 和 libvpx 的 RK3588 预编译 wheel，可从 [hardware-acceleration-v1 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v1) 下载：
+硬件支持取决于当前 PyAV/FFmpeg 构建和平台内核驱动。已提供包含 FFmpeg 8.1.4、Rockchip MPP、libx264 和 libvpx 的 RK3588 预编译 wheel，可从 [hardware-acceleration-v2 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v2) 下载：
 
 ```bash
 pip install "teleimager[server]" \
-  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v1/av-18.1.1+rkmpp-cp311-abi3-manylinux_2_31_aarch64.whl"
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v2/av-18.1.1+rkmpp.2-cp311-abi3-manylinux_2_31_aarch64.whl"
 ```
+
+本版服务端要求使用 v2 RKMPP wheel：可在不重建 RKMPP 编码器的情况下响应 WebRTC 关键帧请求和码率变化。不支持 v1 RKMPP wheel。
 
 该 wheel 面向 Linux aarch64（glibc ≥ 2.31）和 CPython 3.11+，需要 Rockchip MPP 内核接口（`/dev/mpp_service` 和 `/dev/dma_heap/*`）。非 root 用户需执行一次 `--setup-permissions`；root 无需额外权限。该 wheel 支持 H.264/HEVC 硬编码；VP8 仍使用软件 `libvpx`，因为当前 FFmpeg 构建没有 VP8 硬件编码器。
 
@@ -323,7 +325,7 @@ camera:
 teleimager-server
 ```
 
-常用参数：`--config <路径>`（或环境变量 `$TELEIMAGER_CONFIG`）指定其它配置文件；`--no-affinity` 跳过 CPU 核心绑定。
+可用 `--config <路径>`（或环境变量 `$TELEIMAGER_CONFIG`）指定其他配置文件。Linux 下，服务端在已有 CPU 亲和性范围内，RK3588/RK3588S 优先使用 CPU 1–3，Tegra194/234 优先使用 CPU 0–2，其他平台不主动绑核。可用 `--no-affinity` 跳过绑核。
 
 ### 2.3 开机自启动
 

@@ -44,9 +44,8 @@ import re
 import shutil
 import subprocess
 import tempfile
-import platform
 from . import __version__
-from .client import DepthPacket, TripleRingBuffer, ZMQ_PublisherManager, ZMQ_Responder, zstd
+from .client import PLATFORM, DepthPacket, TripleRingBuffer, ZMQ_PublisherManager, ZMQ_Responder, zstd
 # Shared JPEG codec (libturbojpeg): encode(BGR)->jpeg bytes, decode(jpeg)->BGR.
 from turbojpeg import TurboJPEG
 _turbojpeg = TurboJPEG()
@@ -132,13 +131,9 @@ _H264_ENCODE_FRAME = h264.H264Encoder._encode_frame
 
 def _h264_candidates():
     """Prefer the current platform's hardware encoders; probing picks the first working one."""
-    try:
-        compatible = Path("/proc/device-tree/compatible").read_text(errors="ignore").lower()
-    except OSError:
-        compatible = ""
-    if "rockchip" in compatible:
+    if PLATFORM.vendor == "rockchip":
         preferred = (_H264_RKMPP, _H264_V4L2)
-    elif "nvidia" in compatible or "tegra" in compatible or Path("/etc/nv_tegra_release").exists():
+    elif PLATFORM.vendor == "nvidia":
         preferred = (_H264_NVMPI, _H264_NVV4L2, _H264_NVENC)
     else:
         preferred = (_H264_NVENC,)
@@ -148,6 +143,15 @@ def _h264_candidates():
 def _open_h264(encoder, width, height, bitrate):
     """Open an H.264 encoder with TeleImager's latency and GOP options."""
     name, options = encoder
+    if name == "h264_rkmpp":
+        # The v2 RKMPP wheel uses these as the initial 90%-110% CBR range and
+        # rescales them when WebRTC updates codec.bit_rate.
+        options = {
+            **options,
+            "rc": "cbr",
+            "minrate": str(bitrate * 9 // 10),
+            "maxrate": str(bitrate * 11 // 10),
+        }
     codec = av.CodecContext.create(name, "w")
     codec.width = width
     codec.height = height
@@ -172,19 +176,25 @@ def _probe_h264():
             return encoder
         except Exception as e:
             logger_mp.debug(f"[Teleimager] H.264 hardware encoder {encoder[0]} not available: {e}")
+    if PLATFORM.supports_rkmpp_wheel and "h264_rkmpp" not in av.codecs_available:
+        logger_mp.info("[Teleimager] RK3588 detected. For H.264 hardware encoding, see the RKMPP v2 wheel in README 1.3.3.")
     return _SW_H264
 
 
 def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
-    # Mirror aiortc's reset threshold so it never reopens with stock x264 options.
+    encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
     codec = self.codec
-    if codec and (frame.width != codec.width or frame.height != codec.height
-                  or abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate):
-        self.reset()
+    if codec:
+        if frame.width != codec.width or frame.height != codec.height:
+            self.reset()
+        elif encoder == _H264_RKMPP:
+            # v2 RKMPP applies bitrate changes and forced IDRs in place.
+            if codec.bit_rate != target_bitrate:
+                codec.bit_rate = target_bitrate
+        elif abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate:
+            # Mirror aiortc's threshold so reset() does not reopen with stock x264.
+            self.reset()
     if self.codec is None:
-        # Per-sender encoder: starts from the process-wide probe result and only
-        # ever downgrades this sender, so one failing sender cannot affect others.
-        encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
         try:
             self.codec = _open_h264(encoder, frame.width, frame.height, target_bitrate)
         except Exception as e:
@@ -192,6 +202,7 @@ def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
                 raise
             logger_mp.warning(f"[Teleimager] {encoder[0]} failed to open, using libx264: {e}")
             self._teleimager_encoder = _SW_H264
+            encoder = _SW_H264
             self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
         self._frame_count = 0
 
@@ -201,7 +212,6 @@ def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
     try:
         yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
     except av.error.FFmpegError as e:
-        encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
         if encoder == _SW_H264:
             raise
         logger_mp.warning(f"[Teleimager] {encoder[0]} encode failed, falling back to libx264: {e}")
@@ -235,6 +245,9 @@ def _apply_webrtc_config(server_config):
     encoders = ", ".join("vp8 (libvpx)" if c == "vp8" else f"h264 ({_H264_ENCODER[0]})" for c in sorted(codecs))
     logger_mp.info(f"[Teleimager] WebRTC encoder: {encoders}, bitrate min/default/max="
                    f"{h264.MIN_BITRATE}/{h264.DEFAULT_BITRATE}/{h264.MAX_BITRATE}, gop={_GOP_LENGTH}, fps={_WEBRTC_FPS}")
+    if codecs - {"vp8"}:
+        candidates = ", ".join(name for name, _ in _h264_candidates())
+        logger_mp.info(f"[Teleimager] H.264 candidates: {candidates}; selected: {_H264_ENCODER[0]}")
 
 
 # ========================================================
@@ -1502,14 +1515,12 @@ class RealSenseCamera(BaseCamera):
             import pyrealsense2 as rs
             return rs
         except ImportError:
-            arch = platform.machine()
-            system = platform.system()
             msg = (
                 "[RealSense] pyrealsense2 not installed. Try pip first:\n"
                 "    pip install pyrealsense2\n"
             )
 
-            if system == "Linux" and arch.startswith("aarch64"):
+            if PLATFORM.system == "Linux" and PLATFORM.machine.startswith("aarch64"):
                 msg += (
                     "  On ARM/Jetson a matching wheel isn't guaranteed for every Python version.\n"
                     "  If pip reports no matching wheel, build from source instead:\n"
@@ -2747,22 +2758,31 @@ def signal_handler(server, signum, frame):
     logger_mp.info(f"[Teleimager] Received signal {signum}, initiating graceful shutdown...")
     server.stop()
 
-def set_performance_mode(cores=[0, 1, 2]):
-    import psutil
+def set_performance_mode(cores=None):
+    if PLATFORM.system != "Linux":
+        return
+    if cores is None:
+        if PLATFORM.is_rk3588:
+            cores = [1, 2, 3]
+        elif PLATFORM.soc in ("tegra194", "tegra234"):
+            cores = [0, 1, 2]
+        else:
+            return
     try:
-        p = psutil.Process(os.getpid())
-        
-        # Set CPU affinity for the process and all its threads
-        p.cpu_affinity(cores)
-        logger_mp.info(f"[Teleimager] CPU Affinity locked to: {cores}")
-
-    except psutil.AccessDenied:
-        logger_mp.warning("[Teleimager] Access Denied: Run as sudo for full optimization")
+        import psutil
+        # Never expand an affinity mask imposed by the launcher or container.
+        allowed = os.sched_getaffinity(0) - PLATFORM.isolated_cpus
+        cores = [c for c in cores if c in allowed]
+        if not cores:
+            logger_mp.warning("[Teleimager] No preferred CPU cores available; keeping current affinity.")
+            return
+        psutil.Process().cpu_affinity(cores)
+        logger_mp.info(f"[Teleimager] CPU affinity: {cores}")
     except Exception as e:
-        logger_mp.error(f"[Teleimager] Error: {e}")
+        logger_mp.warning(f"[Teleimager] Cannot set CPU affinity: {e}")
 
 def main():
-    logger_mp.info(f"[Teleimager] TeleImager v{__version__} on {platform.system()} {platform.machine()}")
+    logger_mp.info(f"[Teleimager] TeleImager v{__version__}\n{PLATFORM}")
 
     # ANSI colors for --help, only when stdout is a real terminal (skipped when piped/redirected).
     _tty = sys.stdout.isatty()
@@ -2835,7 +2855,7 @@ def main():
         KEY_PEM_PATH = Path(args.key).expanduser().resolve()
 
     if args.affinity:
-        set_performance_mode(cores=[0, 1, 2])
+        set_performance_mode()
 
     server_config = load_server_config(args.config)
 

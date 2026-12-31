@@ -149,12 +149,14 @@ For WebRTC H.264 output, TeleImager probes available hardware encoders at startu
 | x86 NVIDIA | `h264_nvenc` |
 | Fallback | `libx264` |
 
-Hardware support depends on the PyAV/FFmpeg build and the platform kernel driver. A prebuilt RK3588 wheel with FFmpeg 8.1.4, Rockchip MPP, libx264 and libvpx is available from the [hardware-acceleration-v1 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v1):
+Hardware support depends on the PyAV/FFmpeg build and the platform kernel driver. A prebuilt RK3588 wheel with FFmpeg 8.1.4, Rockchip MPP, libx264 and libvpx is available from the [hardware-acceleration-v2 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v2):
 
 ```bash
 pip install "teleimager[server]" \
-  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v1/av-18.1.1+rkmpp-cp311-abi3-manylinux_2_31_aarch64.whl"
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v2/av-18.1.1+rkmpp.2-cp311-abi3-manylinux_2_31_aarch64.whl"
 ```
+
+This server revision requires the v2 RKMPP wheel: it handles WebRTC keyframe requests and bitrate changes without reopening the RKMPP encoder. The v1 RKMPP wheel is not supported.
 
 That wheel targets Linux aarch64 (glibc ≥ 2.31) and CPython 3.11+. It needs the Rockchip MPP kernel interface (`/dev/mpp_service` and `/dev/dma_heap/*`). Non-root users should run `--setup-permissions` once; root needs no extra permission. H.264/HEVC hardware encoding is available in the wheel; VP8 remains software (`libvpx`) because this FFmpeg build has no hardware VP8 encoder.
 
@@ -323,7 +325,7 @@ Then start the service:
 teleimager-server
 ```
 
-Useful flags: `--config <path>` (or `$TELEIMAGER_CONFIG`) to point at another config; `--no-affinity` to skip CPU-core pinning.
+Use `--config <path>` (or `$TELEIMAGER_CONFIG`) to point at another config. On Linux the server prefers CPUs 1–3 on RK3588/RK3588S and 0–2 on Tegra194/234, within the inherited CPU mask. Other platforms keep their existing affinity. Use `--no-affinity` to disable pinning.
 
 ### 2.3 Auto-start on boot
 
