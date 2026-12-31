@@ -585,13 +585,21 @@ class ZMQ_SubscriberThread(threading.Thread):
         self._init_bgr_decoder()
         self._request_bgr = True
 
+    def _queue_for_decode(self, jpg_bytes):
+        pending = self._bgr_decode_queue
+        # The decoder can take the previous frame before we discard it.
+        if pending.full():
+            with contextlib.suppress(queue.Empty):
+                pending.get_nowait()
+                pending.task_done()
+        with contextlib.suppress(queue.Full):
+            pending.put_nowait(jpg_bytes)
+
     def _decoder_loop(self):
         while self._running:
             try:
                 jpg_bytes = self._bgr_decode_queue.get(timeout=0.1)
-                if jpg_bytes is None:
-                    self._bgr_decode_queue.task_done()
-                    continue
+                # A poll timeout also clears the last decoded frame.
                 img_numpy = self._decode_image(jpg_bytes)
                 self._bgr_buffer.write(img_numpy)
                 self._bgr_decode_queue.task_done()
@@ -615,7 +623,9 @@ class ZMQ_SubscriberThread(threading.Thread):
         if self._transform is not None:
             return TeleImage(fps=current_fps, jpg=None, depth=payload)
         if self._request_bgr:
-            return TeleImage(fps=current_fps, jpg=payload, bgr=self._bgr_buffer.read())
+            # The decoder may still be processing a frame from before the timeout.
+            bgr = self._bgr_buffer.read() if payload is not None else None
+            return TeleImage(fps=current_fps, jpg=payload, bgr=bgr)
         return TeleImage(fps=current_fps, jpg=payload)
 
     def stop(self) -> None:
@@ -666,12 +676,7 @@ class ZMQ_SubscriberThread(threading.Thread):
                         self._payload_buffer.write(payload)
                         # enqueue for decoding if needed
                         if self._request_bgr:
-                            try:
-                                if self._bgr_decode_queue.full():
-                                    self._bgr_decode_queue.get_nowait()
-                                self._bgr_decode_queue.put_nowait(img_bytes)
-                            except queue.Full:
-                                pass
+                            self._queue_for_decode(img_bytes)
                         # update fps
                         self._fps_monitor.tick()
                         empty_polls = 0
@@ -683,12 +688,7 @@ class ZMQ_SubscriberThread(threading.Thread):
                 else:
                     self._payload_buffer.write(None)
                     if self._request_bgr:
-                        try:
-                            if self._bgr_decode_queue.full():
-                                self._bgr_decode_queue.get_nowait()
-                            self._bgr_decode_queue.put_nowait(None)
-                        except queue.Full:
-                            pass
+                        self._queue_for_decode(None)
 
                     empty_polls += 1
                     if empty_polls >= stall_threshold:
