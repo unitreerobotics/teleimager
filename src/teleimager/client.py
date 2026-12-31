@@ -863,6 +863,10 @@ class ZMQ_Requester:
         self._port = port
         self._context = zmq.Context()
         self._socket = self._context.socket(zmq.REQ)
+        # A caller can request again after a timeout. Ignore any late reply
+        # to the previous request so it cannot replace the current config.
+        self._socket.setsockopt(zmq.REQ_RELAXED, 1)
+        self._socket.setsockopt(zmq.REQ_CORRELATE, 1)
         self._socket.setsockopt(zmq.LINGER, 0)  # do not wait on close
         self._socket.connect(f"tcp://{self._host}:{self._port}")
 
