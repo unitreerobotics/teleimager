@@ -144,7 +144,7 @@ def _open_h264(encoder, width, height, bitrate):
     """Open an H.264 encoder with TeleImager's latency and GOP options."""
     name, options = encoder
     if name == "h264_rkmpp":
-        # The v2 RKMPP wheel uses these as the initial 90%-110% CBR range and
+        # RKMPP uses these as the initial 90%-110% CBR range and
         # rescales them when WebRTC updates codec.bit_rate.
         options = {
             **options,
@@ -177,7 +177,7 @@ def _probe_h264():
         except Exception as e:
             logger_mp.debug(f"[Teleimager] H.264 hardware encoder {encoder[0]} not available: {e}")
     if PLATFORM.supports_rkmpp_wheel and "h264_rkmpp" not in av.codecs_available:
-        logger_mp.info("[Teleimager] RK3588 detected. For H.264 hardware encoding, see the RKMPP v2 wheel in README 1.3.3.")
+        logger_mp.info("[Teleimager] RK3588 detected. For H.264 hardware encoding, see the RKMPP wheel in README 1.3.3.")
     return _SW_H264
 
 
@@ -188,7 +188,7 @@ def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
         if frame.width != codec.width or frame.height != codec.height:
             self.reset()
         elif encoder == _H264_RKMPP:
-            # v2 RKMPP applies bitrate changes and forced IDRs in place.
+            # RKMPP applies bitrate changes and forced IDRs in place.
             if codec.bit_rate != target_bitrate:
                 codec.bit_rate = target_bitrate
         elif abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate:
@@ -409,17 +409,30 @@ function stop() {
 def _jpeg_to_yuv_frame(jpeg_bytes):
     """Decode MJPEG into a YUV VideoFrame (4:2:0 / 4:2:2 / 4:4:4)."""
     planes = _turbojpeg.decode_to_yuv_planes(jpeg_bytes)
-    h, w = planes[0].shape
-    if planes[1].shape == (h // 2, w // 2):
-        pix_fmt = "yuvj420p"
-    elif planes[1].shape == (h, w // 2):
-        pix_fmt = "yuvj422p"
-    else:
-        pix_fmt = "yuvj444p"
-    frame = av.VideoFrame(w, h, format=pix_fmt)
-    for i, data in enumerate(planes):
-        frame.planes[i].update(data)
-    return frame
+    if len(planes) == 3:
+        h, w = planes[0].shape
+        if planes[1].shape == (h // 2, w // 2) and planes[2].shape == (h // 2, w // 2):
+            pix_fmt = "yuvj420p"
+        elif planes[1].shape == (h, w // 2) and planes[2].shape == (h, w // 2):
+            pix_fmt = "yuvj422p"
+        elif planes[1].shape == (h, w) and planes[2].shape == (h, w):
+            pix_fmt = "yuvj444p"
+        else:
+            pix_fmt = None
+        if pix_fmt:
+            frame = av.VideoFrame(w, h, format=pix_fmt)
+            for plane, data in zip(frame.planes, planes):
+                if plane.line_size == data.shape[1]:
+                    plane.update(data)
+                else:
+                    # PyAV pads rows when the JPEG width is not aligned.
+                    rows = np.frombuffer(plane, dtype=np.uint8).reshape(plane.height, plane.line_size)
+                    rows[:, :data.shape[1]] = data
+            return frame
+
+    # Grayscale / 4:4:0 / 4:1:1 and other uncommon JPEG layouts: decode via BGR.
+    bgr = _turbojpeg.decode(jpeg_bytes)
+    return av.VideoFrame.from_ndarray(bgr, format="bgr24").reformat(format="yuv420p")
 
 # ========================================================
 # WebRTC publish
@@ -1308,6 +1321,40 @@ class BaseCamera:
             self._webrtc_buffer = None
         self._webrtc_seq = 0
         self._webrtc_connected = threading.Event()  # set while a WebRTC client is connected
+        self._jpeg_decoder = None
+        self._use_mpp_jpeg = PLATFORM.is_rk3588 and "mjpeg_rkmpp_ti" in av.codecs_available
+        self._mpp_jpeg_failures = 0
+
+    def _write_webrtc_jpeg(self, jpeg_bytes):
+        """Decode on the capture thread, only while WebRTC needs frames."""
+        if self._use_mpp_jpeg:
+            try:
+                first = self._jpeg_decoder is None
+                if first:
+                    self._jpeg_decoder = av.CodecContext.create("mjpeg_rkmpp_ti", "r")
+                    self._jpeg_decoder.open()
+                frame, = self._jpeg_decoder.decode(av.Packet(jpeg_bytes))
+            except Exception as e:
+                self._jpeg_decoder = None
+                self._mpp_jpeg_failures += 1
+                if self._mpp_jpeg_failures == 1:
+                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: MPP JPEG decode failed, using TurboJPEG: {e}")
+                if self._mpp_jpeg_failures >= 3:
+                    self._use_mpp_jpeg = False
+                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: MPP JPEG decode unavailable, keeping TurboJPEG")
+            else:
+                self._mpp_jpeg_failures = 0
+                if first:
+                    logger_mp.info(f"[Teleimager] {self._cam_topic}: WebRTC JPEG decoder: mjpeg_rkmpp_ti")
+                self._webrtc_buffer.write(frame)
+                return
+
+        try:
+            frame = _jpeg_to_yuv_frame(jpeg_bytes)
+        except (ValueError, RuntimeError, OSError) as e:
+            logger_mp.debug(f"[Teleimager] {self._cam_topic}: dropping invalid JPEG: {e}")
+            return
+        self._webrtc_buffer.write(frame)
 
     def __str__(self):
         raise NotImplementedError
@@ -1789,7 +1836,7 @@ class UVCCamera(BaseCamera):
 
                 if self._webrtc_connected.is_set():
                     if frame.jpeg_buffer is not None:
-                        self._webrtc_buffer.write(_jpeg_to_yuv_frame(bytes(frame.jpeg_buffer)))
+                        self._write_webrtc_jpeg(bytes(frame.jpeg_buffer))
                     elif frame.bgr is not None:
                         self._webrtc_buffer.write(av.VideoFrame.from_ndarray(frame.bgr, format="bgr24"))
 
@@ -2049,7 +2096,7 @@ class V4L2Camera(BaseCamera):
             if self._enable_color_zmq:
                 self._color_zmq_buffer.write(jpeg_bytes)
             if self._webrtc_connected.is_set():
-                self._webrtc_buffer.write(_jpeg_to_yuv_frame(jpeg_bytes))
+                self._write_webrtc_jpeg(jpeg_bytes)
         else:
             # YUYV source: decode to BGR (libswscale); re-encode for ZMQ.
             frames = packet.decode()
@@ -2465,7 +2512,7 @@ class GStreamerCamera(BaseCamera):
 
         # WebRTC needs raw frames, so decode lazily only when a client is connected.
         if self._webrtc_connected.is_set():
-            self._webrtc_buffer.write(_jpeg_to_yuv_frame(jpeg_bytes))
+            self._write_webrtc_jpeg(jpeg_bytes)
 
         if not self._ready.is_set():
             self._ready.set()

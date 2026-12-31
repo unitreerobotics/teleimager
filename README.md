@@ -149,14 +149,14 @@ For WebRTC H.264 output, TeleImager probes available hardware encoders at startu
 | x86 NVIDIA | `h264_nvenc` |
 | Fallback | `libx264` |
 
-Hardware support depends on the PyAV/FFmpeg build and the platform kernel driver. A prebuilt RK3588 wheel with FFmpeg 8.1.4, Rockchip MPP, libx264 and libvpx is available from the [hardware-acceleration-v2 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v2):
+Hardware support depends on the PyAV/FFmpeg build and the platform kernel driver. A prebuilt RK3588 wheel with FFmpeg 8.1.4, Rockchip MPP, libx264 and libvpx is available from the [hardware-acceleration-v3 release](https://github.com/unitreerobotics/teleimager/releases/tag/hardware-acceleration-v3):
 
 ```bash
 pip install "teleimager[server]" \
-  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v2/av-18.1.1+rkmpp.2-cp311-abi3-manylinux_2_31_aarch64.whl"
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-v3/av-18.1.1+rkmpp.3-cp311-abi3-manylinux_2_31_aarch64.whl"
 ```
 
-This server revision requires the v2 RKMPP wheel: it handles WebRTC keyframe requests and bitrate changes without reopening the RKMPP encoder. The v1 RKMPP wheel is not supported.
+On RK3588, this server uses v3's `mjpeg_rkmpp_ti` for baseline 4:2:2 / 4:2:0 JPEG only when WebRTC needs frames. MPP outputs NV12 directly; no RGA is required. If unavailable or decoding fails, that camera uses TurboJPEG without changing H.264 encoding or ZMQ JPEG passthrough. The v2 wheel still supports live bitrate changes and forced IDR, but uses CPU JPEG decoding.
 
 That wheel targets Linux aarch64 (glibc ≥ 2.31) and CPython 3.11+. It needs the Rockchip MPP kernel interface (`/dev/mpp_service` and `/dev/dma_heap/*`). Non-root users should run `--setup-permissions` once; root needs no extra permission. H.264/HEVC hardware encoding is available in the wheel; VP8 remains software (`libvpx`) because this FFmpeg build has no hardware VP8 encoder.
 
