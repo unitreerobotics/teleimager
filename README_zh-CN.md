@@ -145,7 +145,8 @@ WebRTC 的 H.264 输出会在启动时自动探测可用的硬件编码器，硬
 | 平台 | 优先编码器 |
 |---|---|
 | Rockchip RK3588 | `h264_rkmpp` → `h264_v4l2m2m` |
-| Jetson / Tegra | `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` |
+| 带 NVENC 的 Jetson | `h264_jetson` → `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` → `h264_v4l2m2m` |
+| Jetson Orin Nano | `h264_v4l2m2m`（可用时）→ `libx264`（无 NVENC） |
 | x86 NVIDIA | `h264_nvenc` |
 | 回退 | `libx264` |
 
@@ -158,7 +159,18 @@ pip install "teleimager[server]" \
 
 在 RK3588 上，仅当 WebRTC 需要视频帧时，本版服务端才使用 v3 的 `mjpeg_rkmpp_ti` 硬解基线 JPEG（4:2:2 / 4:2:0）。MPP 直接输出 NV12，无需 RGA。硬解不可用或失败时，仅该相机回退到 TurboJPEG，不影响 H.264 编码和 ZMQ JPEG 直通。v2 仍支持动态码率和强制 IDR，但 JPEG 由 CPU 解码。
 
-该 wheel 面向 Linux aarch64（glibc ≥ 2.31）和 CPython 3.11+，需要 Rockchip MPP 内核接口（`/dev/mpp_service` 和 `/dev/dma_heap/*`）。非 root 用户需执行一次 `--setup-permissions`；root 无需额外权限。该 wheel 支持 H.264/HEVC 硬编码；VP8 仍使用软件 `libvpx`，因为当前 FFmpeg 构建没有 VP8 硬件编码器。
+RK3588 wheel 需要 Rockchip MPP 内核接口（`/dev/mpp_service` 和 `/dev/dma_heap/*`）。非 root 用户需执行一次 `--setup-permissions`。该 wheel 支持 H.264/HEVC 硬编码，VP8 使用软件 `libvpx`。
+
+**Jetson Orin NX**（实测 JetPack 5.1.1 / L4T R35.3.1）：独立的预编译 wheel 提供 `h264_jetson` 和 `mjpeg_jetson`。两款 wheel 均面向 Linux aarch64（glibc ≥ 2.31）和 CPython 3.11+。
+
+```bash
+pip install "teleimager[uvc]" \
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-jetson-v2/av-18.1.1+jetson.v2.jp5-cp311-abi3-manylinux_2_31_aarch64.whl"
+```
+
+它要求系统已安装 JetPack 5 的 NVIDIA GStreamer 插件和多媒体运行库；这些库不会打进 wheel。v2 wheel 内置 ABI7 libffi，运行库路径均为相对路径。服务端会在可用时选择 Jetson 封装，否则按相机 / sender 独立回退到 TurboJPEG / libx264。
+
+目前仅验证 Orin NX / L4T R35.3.1；JetPack 6/7 和其他模组尚未验证。若 `import av` 本身失败，则尚未进入编码器回退逻辑。
 
 #### 1.3.4 授予相机访问权限（UVC / 硬件编码权限）
 

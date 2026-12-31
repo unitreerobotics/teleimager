@@ -120,9 +120,19 @@ class PlatformInfo:
         self.compatible = tuple(filter(None, self._device_tree("compatible").lower().split("\0")))
         self.soc = next((c.split(",", 1)[1] for c in self.compatible
                          if c.startswith(("rockchip,rk", "nvidia,tegra"))), "")
+        self.l4t_release = ""
+        if self.system == "Linux":
+            with contextlib.suppress(OSError):
+                release = Path("/etc/nv_tegra_release").read_text(errors="replace")
+                major = release.lstrip("# ").partition(" ")[0].strip()
+                if major.startswith("R") and major[1:].isdigit():
+                    revision = release.partition("REVISION:")[2].partition(",")[0].strip()
+                    if revision and all(part.isdigit() for part in revision.split(".")):
+                        major = f"{major}.{revision}"
+                    self.l4t_release = major
         if any(c.startswith("rockchip,") for c in self.compatible):
             self.vendor = "rockchip"
-        elif self.soc.startswith("tegra") or Path("/etc/nv_tegra_release").exists():
+        elif self.soc.startswith("tegra") or self.l4t_release:
             self.vendor = "nvidia"
         else:
             self.vendor = ""
@@ -139,14 +149,23 @@ class PlatformInfo:
         return self.soc in ("rk3588", "rk3588s")
 
     @property
-    def supports_rkmpp_wheel(self):
-        """Match the v2 wheel's platform and ABI, not device access or driver readiness."""
-        libc, version = self.libc
-        return (self.is_rk3588 and self.system == "Linux" and self.machine == "aarch64"
-                and sys.implementation.name == "cpython" and sys.version_info >= (3, 11)
-                and libc == "glibc" and version.count(".") >= 1
-                and all(part.isdigit() for part in version.split(".")[:2])
-                and tuple(map(int, version.split(".")[:2])) >= (2, 31))
+    def is_jetson(self):
+        return self.vendor == "nvidia" and self.system == "Linux" and self.machine == "aarch64"
+
+    @property
+    def jetson_module(self):
+        # Orin NX and Nano share both Tegra234 and the P3768 carrier board.
+        if not self.is_jetson or self.soc not in ("", "tegra234"):
+            return ""
+        for entry in self.compatible:
+            if not entry.startswith("nvidia,"):
+                continue
+            module = entry.partition(",")[2].rsplit("+", 1)[-1]
+            if module in ("p3767-0000", "p3767-0001"):
+                return "Orin NX"
+            if module in ("p3767-0003", "p3767-0004", "p3767-0005"):
+                return "Orin Nano"
+        return next((name for name in ("Orin NX", "Orin Nano") if name.lower() in self.model.lower()), "")
 
     def __str__(self):
         lines = [f"{self.system} / {self.distro}" if self.distro != self.system else self.system]
@@ -155,6 +174,8 @@ class PlatformInfo:
             lines.append(f"hardware: {hardware}")
         if self.model:
             lines.append(f"board: {self.model}")
+        if self.is_jetson:
+            lines.append(f"Jetson module: {self.jetson_module or 'unknown'} / L4T: {self.l4t_release or 'unknown'}")
         cpu = f"{self.cpu} / {self.cpu_count} cores"
         lines.append(f"cpu: {cpu}")
         if self.isolated_cpus:

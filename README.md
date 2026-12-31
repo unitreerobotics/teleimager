@@ -145,7 +145,8 @@ For WebRTC H.264 output, TeleImager probes available hardware encoders at startu
 | Platform | Preferred encoders |
 |---|---|
 | Rockchip RK3588 | `h264_rkmpp` → `h264_v4l2m2m` |
-| Jetson / Tegra | `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` |
+| Jetson with NVENC | `h264_jetson` → `h264_nvmpi` → `h264_nvv4l2enc` → `h264_nvenc` → `h264_v4l2m2m` |
+| Jetson Orin Nano | `h264_v4l2m2m` (if usable) → `libx264` (no NVENC) |
 | x86 NVIDIA | `h264_nvenc` |
 | Fallback | `libx264` |
 
@@ -158,7 +159,18 @@ pip install "teleimager[server]" \
 
 On RK3588, this server uses v3's `mjpeg_rkmpp_ti` for baseline 4:2:2 / 4:2:0 JPEG only when WebRTC needs frames. MPP outputs NV12 directly; no RGA is required. If unavailable or decoding fails, that camera uses TurboJPEG without changing H.264 encoding or ZMQ JPEG passthrough. The v2 wheel still supports live bitrate changes and forced IDR, but uses CPU JPEG decoding.
 
-That wheel targets Linux aarch64 (glibc ≥ 2.31) and CPython 3.11+. It needs the Rockchip MPP kernel interface (`/dev/mpp_service` and `/dev/dma_heap/*`). Non-root users should run `--setup-permissions` once; root needs no extra permission. H.264/HEVC hardware encoding is available in the wheel; VP8 remains software (`libvpx`) because this FFmpeg build has no hardware VP8 encoder.
+The RK3588 wheel requires the Rockchip MPP kernel interface (`/dev/mpp_service` and `/dev/dma_heap/*`). Non-root users should run `--setup-permissions` once. It supports H.264/HEVC hardware encoding and software VP8 (`libvpx`).
+
+**Jetson Orin NX** (tested on JetPack 5.1.1 / L4T R35.3.1): a separate wheel provides `h264_jetson` and `mjpeg_jetson`. Both wheels target Linux aarch64 (glibc ≥ 2.31) and CPython 3.11+.
+
+```bash
+pip install "teleimager[uvc]" \
+  "https://github.com/unitreerobotics/teleimager/releases/download/hardware-acceleration-jetson-v2/av-18.1.1+jetson.v2.jp5-cp311-abi3-manylinux_2_31_aarch64.whl"
+```
+
+It requires the JetPack 5 NVIDIA GStreamer plugins and system multimedia libraries; they are not bundled in the wheel. The v2 wheel bundles ABI7 libffi with relative runtime paths. The server selects Jetson wrappers when available and falls back to TurboJPEG / libx264 independently per camera / sender.
+
+Only Orin NX with L4T R35.3.1 has been validated. JetPack 6/7 and other modules have not been validated. An `import av` failure occurs before encoder fallback is available.
 
 #### 1.3.4 Grant camera access (UVC / hardware encoding permissions)
 

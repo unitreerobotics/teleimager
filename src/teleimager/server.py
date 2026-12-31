@@ -55,7 +55,7 @@ import ssl
 from pathlib import Path
 import queue
 import fractions
-from typing import Dict, Optional, Tuple, Any
+from typing import Dict, Optional, Tuple, Any, NamedTuple
 
 
 # ========================================================
@@ -105,149 +105,204 @@ def load_server_config(cli_path=None):
 # ========================================================
 # WebRTC encoder (process-wide; configure before starting senders)
 # ========================================================
-# Process-wide WebRTC encoder settings
-_GOP_LENGTH = 60  # frames between keyframes; default 2s at the configured fps
-_WEBRTC_FPS = 30  # encoder frame rate; kept in sync with the camera config
+class H264EncoderSpec(NamedTuple):
+    name: str
+    options: Optional[Dict[str, str]] = None
+    live_bitrate: bool = False
+    synchronous: bool = False  # each input frame must produce output immediately
 
-# H.264 software fallback (CPU)
-_SW_H264 = ("libx264", {"preset": "ultrafast", "tune": "zerolatency", "threads": "1"})
 
-# H.264 hardware encoders as (FFmpeg name, options). A hardware one is used
-# when this FFmpeg build has it and it opens at startup; otherwise libx264.
-_H264_NVENC = ("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"})
-_H264_NVMPI = ("h264_nvmpi", {})
-_H264_NVV4L2 = ("h264_nvv4l2enc", {})
-_H264_RKMPP = ("h264_rkmpp", {})
-_H264_V4L2 = ("h264_v4l2m2m", {})
-_HW_H264 = (_H264_NVENC, _H264_NVMPI, _H264_NVV4L2, _H264_RKMPP, _H264_V4L2)
+_SW_H264 = H264EncoderSpec("libx264", {"preset": "ultrafast", "tune": "zerolatency", "threads": "1"})
+_H264_NVENC = H264EncoderSpec("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "bf": "0", "delay": "0"})
+_H264_NVMPI = H264EncoderSpec("h264_nvmpi")
+_H264_NVV4L2 = H264EncoderSpec("h264_nvv4l2enc")
+_H264_JETSON = H264EncoderSpec("h264_jetson", live_bitrate=True, synchronous=True)
+_H264_RKMPP = H264EncoderSpec("h264_rkmpp", live_bitrate=True)
+_H264_V4L2 = H264EncoderSpec("h264_v4l2m2m")
 
-# Startup probe result; new senders use this as their default encoder.
-# Per-sender fallback state lives on the encoder instance.
-_H264_ENCODER = _SW_H264
+
+class WebRTCConfig(NamedTuple):
+    fps: int = 30
+    gop_length: int = 60
+    h264_encoder: H264EncoderSpec = _SW_H264
+
+
+class HardwareProfile(NamedTuple):
+    h264_candidates: Tuple[H264EncoderSpec, ...]
+    jpeg_decoder: Optional[str]
+    cpu_cores: Optional[tuple]
+
+
+def _make_hardware_profile():
+    """Select immutable platform defaults; probing determines actual availability."""
+    available = av.codecs_available
+    jpeg = None
+    cores = None
+    if PLATFORM.vendor == "rockchip":
+        candidates = (_H264_RKMPP, _H264_V4L2)
+        if PLATFORM.is_rk3588:
+            jpeg = "mjpeg_rkmpp_ti" if "mjpeg_rkmpp_ti" in available else None
+            cores = (1, 2, 3)
+    elif PLATFORM.is_jetson:
+        jpeg = "mjpeg_jetson" if "mjpeg_jetson" in available else None
+        cores = (0, 1, 2) if PLATFORM.soc in ("tegra194", "tegra234") else None
+        if PLATFORM.jetson_module == "Orin Nano":
+            # No NVENC: retain only generic V4L2, which may still be usable.
+            candidates = (_H264_V4L2,)
+        else:
+            candidates = (_H264_JETSON, _H264_NVMPI, _H264_NVV4L2, _H264_NVENC, _H264_V4L2)
+    else:
+        candidates = (_H264_NVENC, _H264_NVMPI, _H264_NVV4L2, _H264_RKMPP, _H264_V4L2)
+    return HardwareProfile(candidates, jpeg, cores)
+
+
+HARDWARE_PROFILE = _make_hardware_profile()
+
+# Process defaults; each sender keeps its own fallback state.
+WEBRTC_CONFIG = WebRTCConfig()
 
 # Original aiortc implementation (bitstream splitting and RTP packetization)
 _H264_ENCODE_FRAME = h264.H264Encoder._encode_frame
 
 
-def _h264_candidates():
-    """Prefer the current platform's hardware encoders; probing picks the first working one."""
-    if PLATFORM.vendor == "rockchip":
-        preferred = (_H264_RKMPP, _H264_V4L2)
-    elif PLATFORM.vendor == "nvidia":
-        preferred = (_H264_NVMPI, _H264_NVV4L2, _H264_NVENC)
-    else:
-        preferred = (_H264_NVENC,)
-    return preferred + tuple(encoder for encoder in _HW_H264 if encoder not in preferred)
-
-
-def _open_h264(encoder, width, height, bitrate):
+def _open_h264(encoder: H264EncoderSpec, width, height, bitrate, config: WebRTCConfig):
     """Open an H.264 encoder with TeleImager's latency and GOP options."""
-    name, options = encoder
-    if name == "h264_rkmpp":
+    options = dict(encoder.options or {})
+    options["g"] = str(config.gop_length)
+    if encoder == _H264_RKMPP:
         # RKMPP uses these as the initial 90%-110% CBR range and
         # rescales them when WebRTC updates codec.bit_rate.
-        options = {
-            **options,
-            "rc": "cbr",
-            "minrate": str(bitrate * 9 // 10),
-            "maxrate": str(bitrate * 11 // 10),
-        }
-    codec = av.CodecContext.create(name, "w")
+        options.update(rc="cbr", minrate=str(bitrate * 9 // 10), maxrate=str(bitrate * 11 // 10))
+    codec = av.CodecContext.create(encoder.name, "w")
     codec.width = width
     codec.height = height
     codec.bit_rate = bitrate
     codec.pix_fmt = "yuv420p"
-    codec.framerate = fractions.Fraction(_WEBRTC_FPS, 1)
-    codec.time_base = fractions.Fraction(1, _WEBRTC_FPS)
-    codec.options = {**options, "g": str(_GOP_LENGTH)}
+    codec.framerate = fractions.Fraction(config.fps, 1)
+    codec.time_base = fractions.Fraction(1, config.fps)
+    codec.options = options
     codec.open()
     return codec
 
 
-def _probe_h264():
-    available = getattr(av, "codecs_available", None)
-    for encoder in _h264_candidates():
-        if available is not None and encoder[0] not in available:
-            logger_mp.debug(f"[Teleimager] H.264 encoder {encoder[0]} not built into FFmpeg")
+def _supports_rkmpp_wheel():
+    """Match the RKMPP wheel ABI, not device access or driver readiness."""
+    libc, version = PLATFORM.libc
+    return (PLATFORM.is_rk3588 and PLATFORM.system == "Linux" and PLATFORM.machine == "aarch64"
+            and sys.implementation.name == "cpython" and sys.version_info >= (3, 11)
+            and libc == "glibc" and version.count(".") >= 1
+            and all(part.isdigit() for part in version.split(".")[:2])
+            and tuple(map(int, version.split(".")[:2])) >= (2, 31))
+
+
+def _probe_h264(config: WebRTCConfig):
+    available = av.codecs_available
+    for encoder in HARDWARE_PROFILE.h264_candidates:
+        if encoder.name not in available:
+            logger_mp.debug(f"[Teleimager] H.264 encoder {encoder.name} not built into FFmpeg")
             continue
+        # Retry only synchronous first-frame timeouts or empty output, never open failures.
         try:
-            codec = _open_h264(encoder, 640, 480, 1_000_000)
-            codec.encode(av.VideoFrame(640, 480, format="yuv420p"))
-            return encoder
+            for _ in range(3 if encoder.synchronous else 1):
+                codec = _open_h264(encoder, 640, 480, 1_000_000, config)
+                try:
+                    packets = codec.encode(av.VideoFrame(640, 480, format="yuv420p"))
+                    if packets or not encoder.synchronous:
+                        return encoder
+                except TimeoutError as e:
+                    logger_mp.debug(f"[Teleimager] {encoder.name} probe timed out: {e}")
+                finally:
+                    del codec  # discard late output before opening another context
         except Exception as e:
-            logger_mp.debug(f"[Teleimager] H.264 hardware encoder {encoder[0]} not available: {e}")
-    if PLATFORM.supports_rkmpp_wheel and "h264_rkmpp" not in av.codecs_available:
+            logger_mp.debug(f"[Teleimager] H.264 hardware encoder {encoder.name} not available: {e}")
+    if _supports_rkmpp_wheel() and _H264_RKMPP.name not in available:
         logger_mp.info("[Teleimager] RK3588 detected. For H.264 hardware encoding, see the RKMPP wheel in README 1.3.3.")
     return _SW_H264
 
 
 def _h264_encode_frame(self, frame, *, force_keyframe, target_bitrate):
-    encoder = getattr(self, "_teleimager_encoder", _H264_ENCODER)
+    config = WEBRTC_CONFIG
+    encoder = getattr(self, "_teleimager_encoder", config.h264_encoder)
     codec = self.codec
     if codec:
         if frame.width != codec.width or frame.height != codec.height:
             self.reset()
-        elif encoder == _H264_RKMPP:
-            # RKMPP applies bitrate changes and forced IDRs in place.
-            if codec.bit_rate != target_bitrate:
-                codec.bit_rate = target_bitrate
-        elif abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate:
+        elif not encoder.live_bitrate and abs(target_bitrate - codec.bit_rate) > 0.1 * codec.bit_rate:
             # Mirror aiortc's threshold so reset() does not reopen with stock x264.
             self.reset()
     if self.codec is None:
         try:
-            self.codec = _open_h264(encoder, frame.width, frame.height, target_bitrate)
+            self.codec = _open_h264(encoder, frame.width, frame.height, target_bitrate, config)
         except Exception as e:
             if encoder == _SW_H264:
                 raise
-            logger_mp.warning(f"[Teleimager] {encoder[0]} failed to open, using libx264: {e}")
+            logger_mp.warning(f"[Teleimager] {encoder.name} failed to open, using libx264: {e}")
             self._teleimager_encoder = _SW_H264
             encoder = _SW_H264
-            self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
+            self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate, config)
         self._frame_count = 0
 
     # Keep aiortc's keyframe requests, bitstream handling and RTP packetization.
-    force_keyframe = force_keyframe or self._frame_count % _GOP_LENGTH == 0
+    force_keyframe = force_keyframe or self._frame_count % config.gop_length == 0
     self._frame_count += 1
     try:
-        yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
+        # Live controls belong to the selected codec; both the Python assignment
+        # and its deferred application during encode share this fallback boundary.
+        if encoder.live_bitrate and self.codec.bit_rate != target_bitrate:
+            self.codec.bit_rate = target_bitrate
+        units = _H264_ENCODE_FRAME(self, frame, force_keyframe=force_keyframe, target_bitrate=target_bitrate)
+        if encoder.synchronous:
+            first = next(units, None)
+            if first is None:
+                raise av.error.FFmpegError(-1, f"{encoder.name} returned no data")
+            yield first
+        yield from units
     except av.error.FFmpegError as e:
         if encoder == _SW_H264:
             raise
-        logger_mp.warning(f"[Teleimager] {encoder[0]} encode failed, falling back to libx264: {e}")
+        logger_mp.warning(f"[Teleimager] {encoder.name} encode/control failed, falling back to libx264: {e}")
         self._teleimager_encoder = _SW_H264
         self.reset()
-        self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate)
+        self.codec = _open_h264(_SW_H264, frame.width, frame.height, target_bitrate, config)
         self._frame_count = 1
         yield from _H264_ENCODE_FRAME(self, frame, force_keyframe=True, target_bitrate=target_bitrate)
 
 
 def _apply_webrtc_config(server_config):
-    global _GOP_LENGTH, _WEBRTC_FPS, _H264_ENCODER
-    cameras = [c for c in (server_config or {}).get("camera", {}).values() if c.get("enable_webrtc")]
-    if not cameras:
+    global WEBRTC_CONFIG
+    rates, codecs = set(), set()
+    for name, camera in (server_config or {}).get("camera", {}).items():
+        if not camera.get("enable_webrtc"):
+            continue
+        fps = int(camera.get("fps", 30))
+        if fps <= 0:
+            raise ValueError(f"[Teleimager] camera.{name}.fps must be positive, got {fps}")
+        rates.add(fps)
+        codecs.add((camera.get("webrtc_codec") or "h264").lower())
+    if not rates:
         return
 
-    cfg = (server_config or {}).get("webrtc", {})
+    cfg = server_config.get("webrtc", {})
     bitrate = cfg.get("bitrate", {})
     for key, attr in (("min", "MIN_BITRATE"), ("default", "DEFAULT_BITRATE"), ("max", "MAX_BITRATE")):
         if key in bitrate and int(bitrate[key]) >= 100_000:
             setattr(h264, attr, int(bitrate[key]))
             setattr(vpx, attr, int(bitrate[key]))
 
-    fps = {int(c.get("fps", 30)) for c in cameras}
-    _WEBRTC_FPS = fps.pop() if len(fps) == 1 else 30
+    fps = rates.pop() if len(rates) == 1 else 30
     gop = int(cfg.get("gop_length") or 0)
-    _GOP_LENGTH = gop if gop > 0 else _WEBRTC_FPS * 2
-    codecs = {(c.get("webrtc_codec") or "h264").lower() for c in cameras}
-    _H264_ENCODER = _probe_h264() if codecs - {"vp8"} else _SW_H264
-    h264.H264Encoder._encode_frame = _h264_encode_frame
-    encoders = ", ".join("vp8 (libvpx)" if c == "vp8" else f"h264 ({_H264_ENCODER[0]})" for c in sorted(codecs))
-    logger_mp.info(f"[Teleimager] WebRTC encoder: {encoders}, bitrate min/default/max="
-                   f"{h264.MIN_BITRATE}/{h264.DEFAULT_BITRATE}/{h264.MAX_BITRATE}, gop={_GOP_LENGTH}, fps={_WEBRTC_FPS}")
+    config = WebRTCConfig(fps, gop if gop > 0 else fps * 2)
     if codecs - {"vp8"}:
-        candidates = ", ".join(name for name, _ in _h264_candidates())
-        logger_mp.info(f"[Teleimager] H.264 candidates: {candidates}; selected: {_H264_ENCODER[0]}")
+        config = config._replace(h264_encoder=_probe_h264(config))
+    WEBRTC_CONFIG = config
+    h264.H264Encoder._encode_frame = _h264_encode_frame
+    name = config.h264_encoder.name
+    encoders = ", ".join("vp8 (libvpx)" if c == "vp8" else f"h264 ({name})" for c in sorted(codecs))
+    logger_mp.info(f"[Teleimager] WebRTC encoder: {encoders}, bitrate min/default/max="
+                   f"{h264.MIN_BITRATE}/{h264.DEFAULT_BITRATE}/{h264.MAX_BITRATE}, gop={config.gop_length}, fps={fps}")
+    if codecs - {"vp8"}:
+        candidates = ", ".join(e.name for e in HARDWARE_PROFILE.h264_candidates)
+        logger_mp.info(f"[Teleimager] H.264 candidates: {candidates}; selected: {name}")
 
 
 # ========================================================
@@ -589,7 +644,7 @@ class WebRTC_PublisherThread(threading.Thread):
                     h264_codecs = [c for c in capabilities.codecs if c.mimeType == "video/H264"]
                     if h264_codecs:
                         transceiver.setCodecPreferences(h264_codecs)
-                        logger_mp.info(f"[Teleimager] Preferred H264 for port:{self._port} (encoder: {_H264_ENCODER[0]})")
+                        logger_mp.info(f"[Teleimager] Preferred H264 for port:{self._port} (encoder: {WEBRTC_CONFIG.h264_encoder.name})")
                     else:
                         logger_mp.warning(f"[Teleimager] H264 preferred but not found, using auto-negotiation for port:{self._port}")
                         
@@ -605,7 +660,7 @@ class WebRTC_PublisherThread(threading.Thread):
                     h264_codecs = [c for c in capabilities.codecs if c.mimeType == "video/H264"]
                     if h264_codecs:
                         transceiver.setCodecPreferences(h264_codecs)
-                        logger_mp.info(f"[Teleimager] Preferred codec '{pref}' not found, falling back to H264 for port:{self._port} (encoder: {_H264_ENCODER[0]})")
+                        logger_mp.info(f"[Teleimager] Preferred codec '{pref}' not found, falling back to H264 for port:{self._port} (encoder: {WEBRTC_CONFIG.h264_encoder.name})")
                     else:
                         logger_mp.warning(f"[Teleimager] Preferred codec '{pref}' not found, using auto-negotiation for port:{self._port}")
                     
@@ -1322,30 +1377,30 @@ class BaseCamera:
         self._webrtc_seq = 0
         self._webrtc_connected = threading.Event()  # set while a WebRTC client is connected
         self._jpeg_decoder = None
-        self._use_mpp_jpeg = PLATFORM.is_rk3588 and "mjpeg_rkmpp_ti" in av.codecs_available
-        self._mpp_jpeg_failures = 0
+        self._jpeg_hw_codec = HARDWARE_PROFILE.jpeg_decoder
+        self._jpeg_hw_failures = 0
 
     def _write_webrtc_jpeg(self, jpeg_bytes):
         """Decode on the capture thread, only while WebRTC needs frames."""
-        if self._use_mpp_jpeg:
+        if self._jpeg_hw_codec:
             try:
                 first = self._jpeg_decoder is None
                 if first:
-                    self._jpeg_decoder = av.CodecContext.create("mjpeg_rkmpp_ti", "r")
+                    self._jpeg_decoder = av.CodecContext.create(self._jpeg_hw_codec, "r")
                     self._jpeg_decoder.open()
                 frame, = self._jpeg_decoder.decode(av.Packet(jpeg_bytes))
             except Exception as e:
                 self._jpeg_decoder = None
-                self._mpp_jpeg_failures += 1
-                if self._mpp_jpeg_failures == 1:
-                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: MPP JPEG decode failed, using TurboJPEG: {e}")
-                if self._mpp_jpeg_failures >= 3:
-                    self._use_mpp_jpeg = False
-                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: MPP JPEG decode unavailable, keeping TurboJPEG")
+                self._jpeg_hw_failures += 1
+                if self._jpeg_hw_failures == 1:
+                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: {self._jpeg_hw_codec} JPEG decode failed, using TurboJPEG: {e}")
+                if self._jpeg_hw_failures >= 3:
+                    self._jpeg_hw_codec = None
+                    logger_mp.warning(f"[Teleimager] {self._cam_topic}: hardware JPEG decode unavailable, keeping TurboJPEG")
             else:
-                self._mpp_jpeg_failures = 0
+                self._jpeg_hw_failures = 0
                 if first:
-                    logger_mp.info(f"[Teleimager] {self._cam_topic}: WebRTC JPEG decoder: mjpeg_rkmpp_ti")
+                    logger_mp.info(f"[Teleimager] {self._cam_topic}: WebRTC JPEG decoder: {self._jpeg_hw_codec}")
                 self._webrtc_buffer.write(frame)
                 return
 
@@ -2809,11 +2864,8 @@ def set_performance_mode(cores=None):
     if PLATFORM.system != "Linux":
         return
     if cores is None:
-        if PLATFORM.is_rk3588:
-            cores = [1, 2, 3]
-        elif PLATFORM.soc in ("tegra194", "tegra234"):
-            cores = [0, 1, 2]
-        else:
+        cores = HARDWARE_PROFILE.cpu_cores
+        if cores is None:
             return
     try:
         import psutil
